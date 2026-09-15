@@ -1,0 +1,42 @@
+#!/bin/sh /etc/rc.common
+
+# After the network and firewall are up.
+START=96
+STOP=10
+
+extra_command 'apply'  'Rebuild the config and reapply everything'
+extra_command 'update' 'Fetch the subscription, then apply'
+extra_command 'status' 'Show current state'
+
+boot() {
+	# Give the WAN a moment: the first run wants to reach the provider.
+	( sleep 15; /usr/bin/mirax start >/dev/null 2>&1 ) &
+}
+
+start() {
+	[ "$(uci -q get mirax.main.enabled)" = "1" ] || {
+		echo "mirax is disabled"
+		return 0
+	}
+	/usr/bin/mirax start
+}
+
+stop() {
+	/usr/bin/mirax stop
+}
+
+reload() {
+	/usr/bin/mirax apply
+}
+
+apply() {
+	/usr/bin/mirax apply
+}
+
+update() {
+	/usr/bin/mirax update
+}
+
+status() {
+	/usr/bin/mirax status
+}

@@ -1,0 +1,112 @@
+'use strict';
+'require view';
+'require form';
+'require uci';
+'require ui';
+'require mirax.actions as actions';
+
+var call = actions.call;
+
+// A UCI list edited as free text: one entry per line, blank lines and
+// anything after # ignored. Keeping the comments in the stored list is what
+// lets an entry be parked with a # instead of deleted.
+function textList(section, name, title, description, placeholder) {
+	var o = section.option(form.TextValue, name, title, description);
+
+	o.rows = 10;
+	o.monospace = true;
+	o.placeholder = placeholder;
+
+	o.cfgvalue = function(section_id) {
+		var v = uci.get('mirax', section_id, name);
+		if (v == null)
+			return '';
+		return (Array.isArray(v) ? v : [ v ]).join('\n');
+	};
+
+	o.write = function(section_id, value) {
+		var lines = (value || '').split(/\r?\n/)
+			.map(function(s) { return s.trim(); })
+			.filter(function(s) { return s.length > 0; });
+
+		if (lines.length)
+			uci.set('mirax', section_id, name, lines);
+		else
+			uci.unset('mirax', section_id, name);
+	};
+
+	o.remove = function(section_id) {
+		uci.unset('mirax', section_id, name);
+	};
+
+	return o;
+}
+
+return view.extend({
+	load: function() {
+		return call.catalog();
+	},
+
+	render: function(catalog) {
+		var m, s;
+
+		m = new form.Map('mirax', _('Маршрутизация'),
+			_('Что уходит в VPN. Всё остальное идёт напрямую — там работает zapret2.'));
+
+		s = m.section(form.NamedSection, 'routing', 'routing', _('Готовые списки'),
+			_('Наборы доменов от itdoginfo/allow-domains. ' +
+			  'Mirax скачивает их через сам VPN и держит локально, ' +
+			  'поэтому недоступность источника не мешает Xray запуститься.'));
+
+		var o = s.option(form.MultiValue, 'community', _('Что вести через VPN'));
+		o.widget = 'checkbox';
+		o.orientation = 'vertical';
+		(catalog.sets || []).forEach(function(set) {
+			o.value(set.name, set.label);
+		});
+
+		s = m.section(form.NamedSection, 'routing', 'routing', _('Свои правила'),
+			_('По одной записи в строке. Пустые строки игнорируются, ' +
+			  'строка с # в начале — комментарий: так запись можно временно ' +
+			  'отключить, не удаляя её.'));
+
+		textList(s, 'domain', _('Домены через VPN'),
+			_('Домен и все его поддомены.'),
+			'# соцсети\nexample.com\n# отключено до выходных\n#rutracker.org');
+
+		textList(s, 'subnet', _('Подсети через VPN'),
+			_('IP-диапазоны, которые нужно завернуть в туннель.'),
+			'203.0.113.0/24\n# 198.51.100.0/24');
+
+		textList(s, 'exclude_subnet', _('Исключения'),
+			_('Всегда напрямую, даже если попали в список выше.'),
+			'10.0.0.0/8\n192.168.0.0/16');
+
+		// The action bar belongs on every tab, not only on the overview.
+		return m.render().then(function(rendered) {
+			return E([], [ rendered, actions.bar() ]);
+		});
+	},
+
+	// Saving the UCI change is only half the job: Xray needs the new config.
+	handleSaveApply: function(ev, mode) {
+		return this.handleSave(ev).then(function() {
+			ui.showModal(_('Применение'), [
+				E('p', { 'class': 'spinning' }, _('Перестраиваю конфиг Xray...'))
+			]);
+			return call.apply();
+		}).then(function(res) {
+			ui.hideModal();
+			if (res && res.success)
+				ui.addNotification(null, E('p', _('Маршрутизация применена')), 'info');
+			else
+				ui.addNotification(null, [
+					E('p', _('Не удалось применить конфиг')),
+					E('pre', {}, (res && res.output) ? res.output : _('нет вывода'))
+				], 'error');
+		}).catch(function(err) {
+			ui.hideModal();
+			ui.addNotification(null, E('p', err.message), 'error');
+		});
+	}
+});

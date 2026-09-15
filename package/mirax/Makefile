@@ -1,0 +1,80 @@
+#
+# OpenWrt package: mirax - sing-box VPN control with a LuCI front-end.
+#
+# Build with an OpenWrt SDK matching the target (24.10, aarch64_cortex-a53):
+#   cp -r package/mirax <sdk>/package/mirax
+#   make package/mirax/compile V=s
+#
+include $(TOPDIR)/rules.mk
+
+PKG_NAME:=mirax
+PKG_VERSION:=0.1.0
+PKG_RELEASE:=1
+
+PKG_MAINTAINER:=Mirax
+PKG_LICENSE:=MIT
+
+include $(INCLUDE_DIR)/package.mk
+
+define Package/mirax
+  SECTION:=net
+  CATEGORY:=Network
+  SUBMENU:=VPN
+  TITLE:=sing-box VPN control (subscription, routing, node switching)
+  # Deliberately no xray-core dependency: the feed ships 25.1.30, which
+  # cannot complete REALITY against current servers. Install the upstream
+  # binary with scripts/install-xray.sh instead.
+  DEPENDS:=+curl +ucode +ucode-mod-fs +ucode-mod-uci \
+           +jsonfilter +nftables +kmod-nft-tproxy +kmod-nf-socket \
+           +luci-base +rpcd
+  PKGARCH:=all
+endef
+
+define Package/mirax/description
+  mirax manages an Xray instance driven by a provider subscription:
+  it fetches the node list, rebuilds the Xray config, installs the
+  nftables/policy-routing layer that steers LAN traffic into tproxy,
+  and lets you switch nodes from LuCI.
+
+  Designed to sit next to zapret2: only listed destinations go through
+  the VPN, everything else stays direct where zapret2 keeps working.
+endef
+
+define Package/mirax/conffiles
+/etc/config/mirax
+endef
+
+# Everything ships as-is from root/.
+define Build/Compile
+endef
+
+define Package/mirax/install
+	$(CP) ./root/. $(1)/
+	$(INSTALL_DIR) $(1)/etc/mirax/assets
+endef
+
+define Package/mirax/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] && exit 0
+
+/etc/init.d/rpcd restart >/dev/null 2>&1
+rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
+
+echo "mirax installed. Needs Xray >= 26 at /usr/bin/xray."
+echo "Then set the subscription URL and enable it:"
+echo "  uci set mirax.main.subscription_url='https://...'"
+echo "  uci set mirax.main.enabled=1; uci commit mirax"
+echo "  mirax update"
+exit 0
+endef
+
+define Package/mirax/prerm
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] && exit 0
+
+/usr/bin/mirax stop >/dev/null 2>&1
+/etc/init.d/mirax disable >/dev/null 2>&1
+exit 0
+endef
+
+$(eval $(call BuildPackage,mirax))

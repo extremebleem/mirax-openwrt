@@ -1,0 +1,80 @@
+# Mirror the CI-built Xray packages from GitHub into this project's package
+# registry.
+#
+# A plain GitLab pull-mirror copies git refs only, and these .ipk files are
+# release assets - they are not in git at all. So the mirror stays useless
+# until something actively copies them, which is what this job does.
+#
+# The job runs on GitLab's shared runners, so it reaches GitHub from GitLab's
+# network rather than yours: that is the whole point of having the mirror.
+#
+# Install as .gitlab-ci.yml in https://gitlab.com/<account>/openwrt-xray
+# and add a pipeline schedule (Build -> Pipeline schedules), daily is plenty.
+
+stages:
+  - sync
+
+variables:
+  UPSTREAM: 'yichya/openwrt-xray'
+  # Only the architectures actually in use; add more when a router needs them.
+  ARCHS: 'aarch64_cortex-a53 aarch64_cortex-a72 aarch64_generic x86_64'
+
+sync-packages:
+  stage: sync
+  image: alpine:3.20
+  rules:
+    - if: $CI_PIPELINE_SOURCE == 'schedule'
+    - if: $CI_PIPELINE_SOURCE == 'web'
+  before_script:
+    - apk add --no-cache curl jq
+  script:
+    - |
+      set -eu
+
+      TAG="${XRAY_TAG:-$(curl -fsSL "https://api.github.com/repos/$UPSTREAM/releases/latest" | jq -r .tag_name)}"
+      VER="${TAG#v}"
+      echo "upstream release: $TAG"
+
+      BASE="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/openwrt-xray/${VER}"
+      uploaded=0
+
+      for arch in $ARCHS; do
+        file="openwrt-xray_${VER}-1_${arch}.ipk"
+
+        # Skip what is already mirrored so a daily schedule is cheap.
+        if curl -fsI --header "JOB-TOKEN: $CI_JOB_TOKEN" "$BASE/$file" >/dev/null 2>&1; then
+          echo "  $file already present"
+          continue
+        fi
+
+        echo "  fetching $file"
+        if ! curl -fsSL -o "$file" \
+             "https://github.com/$UPSTREAM/releases/download/$TAG/$file"; then
+          echo "  !! not published upstream for $arch, skipping"
+          continue
+        fi
+
+        curl -fsS --fail --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+             --upload-file "$file" "$BASE/$file"
+        echo "  uploaded $file ($(wc -c < "$file") bytes)"
+        rm -f "$file"
+        uploaded=$((uploaded + 1))
+      done
+
+      echo "done: $uploaded new file(s) for $VER"
+
+      # A checksum list, because the upstream release publishes none.
+      : > SHA256SUMS
+      for arch in $ARCHS; do
+        file="openwrt-xray_${VER}-1_${arch}.ipk"
+        if curl -fsSL --header "JOB-TOKEN: $CI_JOB_TOKEN" -o "$file" "$BASE/$file" 2>/dev/null; then
+          sha256sum "$file" >> SHA256SUMS
+          rm -f "$file"
+        fi
+      done
+      curl -fsS --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+           --upload-file SHA256SUMS "$BASE/SHA256SUMS"
+  artifacts:
+    paths:
+      - SHA256SUMS
+    expire_in: 30 days

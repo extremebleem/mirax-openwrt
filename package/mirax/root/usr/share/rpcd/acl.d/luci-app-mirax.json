@@ -1,0 +1,26 @@
+{
+	"luci-app-mirax": {
+		"description": "Grant access to Mirax VPN control",
+		"read": {
+			"ubus": {
+				"luci.mirax": [ "status", "nodes", "catalog", "subs", "logs" ],
+				"luci": [ "getInitList", "setInitAction" ],
+				"service": [ "list" ],
+				"uci": [ "get", "state" ]
+			},
+			"uci": [ "mirax" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.mirax": [
+					"switch_node", "ping", "ping_all",
+					"update", "apply", "start", "stop",
+					"sub_add", "sub_use", "sub_del"
+				],
+				"luci": [ "setInitAction" ],
+				"uci": [ "add", "apply", "changes", "commit", "delete", "order", "set" ]
+			},
+			"uci": [ "mirax" ]
+		}
+	}
+}

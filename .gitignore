@@ -1,0 +1,7 @@
+# Router credentials and the GitLab token
+.env
+
+# Snapshots pulled off the live router: real subscription URLs, UUIDs, keys
+router-snapshot/
+
+*.local

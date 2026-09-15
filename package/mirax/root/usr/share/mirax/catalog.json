@@ -1,0 +1,30 @@
+{
+  "base_url": "https://github.com/itdoginfo/allow-domains/releases/latest/download",
+  "sets": [
+    { "name": "russia_inside",  "label": "Russia inside (RU-ресурсы)" },
+    { "name": "russia_outside", "label": "Russia outside (заблокированные в RU)" },
+    { "name": "geoblock",       "label": "Geoblock (блокируют российские IP)" },
+    { "name": "block",          "label": "Block (реестр РКН)" },
+    { "name": "hodca",          "label": "HoDCA (сборный список)" },
+    { "name": "telegram",       "label": "Telegram" },
+    { "name": "discord",        "label": "Discord" },
+    { "name": "meta",           "label": "Meta (Instagram, Facebook, WhatsApp)" },
+    { "name": "twitter",        "label": "Twitter / X" },
+    { "name": "tiktok",         "label": "TikTok" },
+    { "name": "youtube",        "label": "YouTube" },
+    { "name": "google_ai",      "label": "Google AI (Gemini)" },
+    { "name": "google_play",    "label": "Google Play" },
+    { "name": "google_meet",    "label": "Google Meet" },
+    { "name": "roblox",         "label": "Roblox" },
+    { "name": "hdrezka",        "label": "HDRezka" },
+    { "name": "anime",          "label": "Anime" },
+    { "name": "news",           "label": "News" },
+    { "name": "porn",           "label": "Adult" },
+    { "name": "cloudflare",     "label": "Cloudflare" },
+    { "name": "cloudfront",     "label": "CloudFront" },
+    { "name": "digitalocean",   "label": "DigitalOcean" },
+    { "name": "hetzner",        "label": "Hetzner" },
+    { "name": "ovh",            "label": "OVH" },
+    { "name": "ukraine_inside", "label": "Ukraine inside" }
+  ]
+}

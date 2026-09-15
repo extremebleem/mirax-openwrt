@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Run a command inside the OpenWrt test container: ./scripts/ct 'mirax status'
+set -euo pipefail
+exec docker exec -i owrt sh -c "$*"

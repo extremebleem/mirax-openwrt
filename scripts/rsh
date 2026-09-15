@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Выполнить команду на роутере: ./scripts/rsh 'uname -a'
+set -euo pipefail
+cd "$(dirname "$0")/.."
+set -a; . ./.env; set +a
+exec sshpass -p "$ROUTER_PASS" ssh $SSH_OPTS \
+  -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa \
+  -p "$ROUTER_PORT" "$ROUTER_USER@$ROUTER_HOST" "$@"

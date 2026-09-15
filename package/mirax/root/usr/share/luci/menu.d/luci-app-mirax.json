@@ -1,0 +1,28 @@
+{
+	"admin/services/mirax": {
+		"title": "Mirax",
+		"order": 55,
+		"action": { "type": "firstchild" },
+		"depends": { "acl": [ "luci-app-mirax" ] }
+	},
+	"admin/services/mirax/overview": {
+		"title": "Обзор",
+		"order": 10,
+		"action": { "type": "view", "path": "mirax/overview" }
+	},
+	"admin/services/mirax/routing": {
+		"title": "Маршрутизация",
+		"order": 20,
+		"action": { "type": "view", "path": "mirax/routing" }
+	},
+	"admin/services/mirax/settings": {
+		"title": "Настройки",
+		"order": 30,
+		"action": { "type": "view", "path": "mirax/settings" }
+	},
+	"admin/services/mirax/logs": {
+		"title": "Журнал",
+		"order": 40,
+		"action": { "type": "view", "path": "mirax/logs" }
+	}
+}

@@ -1,0 +1,12 @@
+#!/bin/sh
+# fw4 reloads can drop our table; put it back when mirax is meant to be up.
+
+[ "$ACTION" = "add" ] || exit 0
+[ "$(uci -q get mirax.main.enabled)" = "1" ] || exit 0
+
+. /usr/lib/mirax/network.sh
+
+mirax_steering_active || {
+	mirax_log "firewall reload detected, reinstalling steering"
+	mirax_steering_up
+}

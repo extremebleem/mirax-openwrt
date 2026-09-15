@@ -1,0 +1,259 @@
+#!/bin/sh
+# mirax - Xray-based VPN control for OpenWrt, alongside zapret2.
+
+. /usr/lib/mirax/common.sh
+. /usr/lib/mirax/subs.sh
+. /usr/lib/mirax/subscription.sh
+. /usr/lib/mirax/network.sh
+. /usr/lib/mirax/rulesets.sh
+. /usr/lib/mirax/probe.sh
+
+TMP_CONFIG='/tmp/mirax/config.json'
+
+usage() {
+	cat <<USAGE
+Usage: mirax <command> [args]
+
+  update [sub]      fetch a subscription (default: active) and lists, rebuild
+  generate          rebuild the Xray config from cache + UCI
+  apply             generate, restart Xray and reinstall the proxy rules
+  start             route LAN traffic through the VPN
+  stop              stop routing LAN traffic through the VPN
+  restart           stop, then start
+  status            show what is running
+  nodes             list nodes from the cached subscription
+  switch <tag>      select a node and restart Xray on it
+  ping [tag]        measure a node's real latency through a test tunnel
+  ping-all          measure every node and cache the results
+  pings             print the cached measurements as JSON
+  subs              list subscriptions
+  sub add <n> <url> add a subscription
+  sub use <id>      make a subscription active
+  sub del <id>      remove a subscription
+  rulesets          refresh geosite.dat
+  lists             show the cached lists
+  log               tail the Xray log
+USAGE
+}
+
+# ---- xray lifecycle --------------------------------------------------------
+
+xray_start() {
+	local pid
+
+	mirax_xray_running && return 0
+
+	[ -x "$XRAY_BIN" ] || mirax_die "$XRAY_BIN is missing - install the Xray binary first"
+	[ -s "$XRAY_CONFIG" ] || mirax_die "no config - run 'mirax generate' first"
+
+	mirax_init
+	mirax_xray_env
+
+	"$XRAY_BIN" run -c "$XRAY_CONFIG" >"$XRAY_LOG" 2>&1 &
+	pid=$!
+	echo "$pid" > "$XRAY_PIDFILE"
+
+	if mirax_xray_stable; then
+		mirax_log "xray is running (pid $pid)"
+		return 0
+	fi
+
+	tail -6 "$XRAY_LOG" 2>/dev/null | cut -c1-240 >&2
+	xray_stop
+	return 1
+}
+
+xray_stop() {
+	local pid
+	pid="$(mirax_xray_pid)" || { rm -f "$XRAY_PIDFILE"; return 0; }
+
+	kill "$pid" 2>/dev/null
+	sleep 1
+	kill -0 "$pid" 2>/dev/null && { sleep 2; kill -9 "$pid" 2>/dev/null; }
+	rm -f "$XRAY_PIDFILE"
+	mirax_log "xray stopped"
+}
+
+xray_restart() {
+	xray_stop
+	xray_start
+}
+
+# ---- commands --------------------------------------------------------------
+
+cmd_generate() {
+	local active
+
+	[ -s "$MIRAX_NODES" ] || mirax_die "no cached subscription - run 'mirax update' first"
+
+	mirax_init
+	mirax_xray_env
+
+	active="$("$MIRAX_GEN" "$TMP_CONFIG")" || mirax_die "config generation failed"
+
+	"$XRAY_BIN" run -test -c "$TMP_CONFIG" >/dev/null 2>&1 \
+		|| mirax_die "xray rejected the generated config"
+
+	[ -f "$XRAY_CONFIG" ] && cp "$XRAY_CONFIG" "$XRAY_BACKUP"
+
+	cp "$TMP_CONFIG" "$XRAY_CONFIG"
+	chmod 600 "$XRAY_CONFIG"
+	rm -f "$TMP_CONFIG"
+
+	if [ "$(mirax_get main active_node)" != "$active" ]; then
+		uci set "mirax.main.active_node=$active"
+		uci commit mirax
+	fi
+
+	mirax_log "config generated (active node: $active)"
+}
+
+cmd_rollback() {
+	# Steering into an Xray that will not run is a black hole - drop it
+	# first, so the LAN falls back to a working direct route.
+	if mirax_steering_active; then
+		mirax_err "removing the proxy rules so the LAN keeps working"
+		mirax_steering_down
+	fi
+
+	[ -f "$XRAY_BACKUP" ] || return 1
+
+	mirax_err "restoring the previous config"
+	cp "$XRAY_BACKUP" "$XRAY_CONFIG"
+	xray_restart
+}
+
+cmd_apply() {
+	mirax_rulesets_sync || true
+	cmd_generate || return 1
+	xray_restart || { cmd_rollback; return 1; }
+	mirax_enabled && mirax_steering_up
+	return 0
+}
+
+cmd_update() {
+	mirax_fetch_subscription "${1:-}"
+	cmd_apply
+}
+
+cmd_sub() {
+	local action="$1"; shift 2>/dev/null
+
+	case "$action" in
+		add)
+			mirax_sub_add "$1" "$2" >/dev/null || return 1
+			;;
+		use)
+			mirax_sub_use "$1"
+			case "$?" in
+				0) cmd_apply ;;
+				2) cmd_update ;;   # never fetched: pull it now
+				*) return 1 ;;
+			esac
+			;;
+		del)
+			mirax_sub_del "$1"
+			;;
+		*)
+			mirax_die "usage: mirax sub add|use|del ..."
+			;;
+	esac
+}
+
+cmd_start() {
+	mirax_enabled || mirax_die "mirax is disabled (uci set mirax.main.enabled=1)"
+	[ -s "$MIRAX_NODES" ] || mirax_fetch_subscription
+	mirax_rulesets_sync || true
+	cmd_generate || return 1
+	xray_restart || { cmd_rollback; return 1; }
+	mirax_steering_up
+}
+
+cmd_stop() {
+	mirax_steering_down
+	xray_stop
+}
+
+cmd_status() {
+	printf 'enabled:      %s\n' "$(mirax_enabled && echo yes || echo no)"
+	printf 'xray:         %s\n' "$(mirax_xray_running && echo "running (pid $(mirax_xray_pid))" || echo stopped)"
+	printf 'proxy:        %s\n' "$(mirax_steering_active && echo active || echo inactive)"
+	printf 'active node:  %s\n' "$(mirax_get main active_node '-')"
+	printf 'subscription: %s\n' "$(mirax_sub_active >/dev/null 2>&1 \
+		&& mirax_sub_name "$(mirax_sub_active)" || echo 'none')"
+	printf 'nodes:        %s\n' "$([ -s "$MIRAX_NODES" ] \
+		&& echo "cached $(date -r "$MIRAX_NODES" '+%F %T'), $(grep -c '^vless://' "$MIRAX_NODES") node(s)" \
+		|| echo 'not fetched')"
+	printf 'geosite:      %s\n' "$([ -s "$(mirax_geosite_path)" ] \
+		&& echo "$(wc -c < "$(mirax_geosite_path)") bytes" || echo 'missing')"
+}
+
+cmd_nodes() {
+	local active tag server port
+	active="$(mirax_get main active_node)"
+
+	[ -s "$MIRAX_NODES" ] || mirax_die "no cached subscription"
+
+	mirax_node_table | while IFS="$(printf '\t')" read -r tag server port; do
+		if [ "$tag" = "$active" ]; then
+			printf '* %-42s %s:%s\n' "$tag" "$server" "$port"
+		else
+			printf '  %-42s %s:%s\n' "$tag" "$server" "$port"
+		fi
+	done
+}
+
+cmd_switch() {
+	local node="$1"
+	[ -n "$node" ] || mirax_die "usage: mirax switch <tag>"
+
+	mirax_node_tags | grep -Fxq "$node" \
+		|| mirax_log "note: '$node' is not in the cached subscription"
+
+	uci set "mirax.main.active_node=$node"
+	uci commit mirax
+
+	cmd_generate || return 1
+	xray_restart || { cmd_rollback; return 1; }
+
+	mirax_log "switched to $node"
+}
+
+cmd_ping() {
+	local node="$1" ms
+	[ -n "$node" ] || node="$(mirax_get main active_node)"
+	[ -n "$node" ] || mirax_die "no node to test"
+
+	ms="$(mirax_ping_one "$node")"
+	[ -n "$ms" ] || { echo "$node: unreachable"; return 1; }
+	echo "$node: ${ms} ms"
+}
+
+cmd_rulesets() {
+	mirax_rulesets_sync
+}
+
+cmd_log() {
+	[ -f "$XRAY_LOG" ] && tail -40 "$XRAY_LOG" || echo "(no log yet)"
+}
+
+case "$1" in
+	update)   shift; cmd_update "$@" ;;
+	generate) cmd_generate ;;
+	apply)    cmd_apply ;;
+	start)    cmd_start ;;
+	stop)     cmd_stop ;;
+	restart)  cmd_stop; cmd_start ;;
+	status)   cmd_status ;;
+	nodes)    cmd_nodes ;;
+	switch)   shift; cmd_switch "$@" ;;
+	ping)     shift; cmd_ping "$@" ;;
+	ping-all) mirax_ping_all ;;
+	pings)    mirax_ping_cache_read ;;
+	subs)     mirax_subs_list ;;
+	sub)      shift; cmd_sub "$@" ;;
+	rulesets) cmd_rulesets ;;
+	lists)    mirax_rulesets_list ;;
+	log)      cmd_log ;;
+	*)        usage; exit 1 ;;
+esac

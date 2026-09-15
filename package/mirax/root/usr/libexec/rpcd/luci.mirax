@@ -1,0 +1,260 @@
+#!/usr/bin/ucode
+// rpcd backend for luci-app-mirax.
+'use strict';
+
+import { popen, readfile, stat, stdin } from 'fs';
+
+const MIRAX   = '/usr/bin/mirax';
+const NODES   = '/etc/mirax/nodes.txt';
+const CATALOG = '/usr/share/mirax/catalog.json';
+const GEOSITE = '/etc/mirax/assets/geosite.dat';
+
+function sh(cmd) {
+	let proc = popen(cmd + ' 2>&1');
+	if (!proc)
+		return { code: -1, output: '' };
+	let out = proc.read('all');
+	let code = proc.close();
+	return { code: code, output: out ? trim(out) : '' };
+}
+
+function quote(s) {
+	return "'" + replace('' + s, "'", "'\\''") + "'";
+}
+
+function read_json(path, fallback) {
+	let raw = readfile(path);
+	if (!raw)
+		return fallback;
+	try { return json(raw); } catch (e) { return fallback; }
+}
+
+function uci_get(section, option) {
+	let r = sh(sprintf('uci -q get mirax.%s.%s', section, option));
+	return (r.code == 0) ? r.output : '';
+}
+
+function hexval(c) {
+	if (c >= 48 && c <= 57)  return c - 48;
+	if (c >= 97 && c <= 102) return c - 87;
+	if (c >= 65 && c <= 70)  return c - 55;
+	return -1;
+}
+
+function urldecode(s) {
+	let out = '';
+	for (let i = 0; i < length(s); i++) {
+		let c = substr(s, i, 1);
+		if (c == '%' && i + 2 < length(s)) {
+			let hi = hexval(ord(s, i + 1)), lo = hexval(ord(s, i + 2));
+			if (hi >= 0 && lo >= 0) { out += chr(hi * 16 + lo); i += 2; continue; }
+		}
+		out += c;
+	}
+	return out;
+}
+
+// Why a node cannot be offered, or null when it can.
+function unsupported_reason(scheme) {
+	switch (scheme) {
+	case 'vless':
+		return null;
+	case 'hy2':
+	case 'hysteria':
+	case 'hysteria2':
+		return 'Xray не поддерживает hysteria2';
+	case 'vmess':
+	case 'trojan':
+	case 'ss':
+		return 'протокол ' + scheme + ' пока не реализован в Mirax';
+	default:
+		return 'неизвестный протокол ' + scheme;
+	}
+}
+
+// Every node from the subscription, including the ones Xray cannot use:
+// hiding them just makes the list look mysteriously short.
+function cached_nodes() {
+	let raw = readfile(NODES);
+	if (!raw)
+		return [];
+
+	let out = [];
+	for (let line in split(raw, '\n')) {
+		line = trim(line);
+		if (line == '')
+			continue;
+
+		let m = match(line, /^([a-z0-9]+):\/\/[^@]*@?([^:\/?#]+):([0-9]+)([^#]*)(#(.*))?$/);
+		if (!m) {
+			push(out, { tag: substr(line, 0, 40), type: '?', security: 'none',
+			            server: '', server_port: 0, supported: false,
+			            reason: 'строка не разобрана' });
+			continue;
+		}
+
+		let params = m[4] ? m[4] : '';
+		let sec = match(params, /security=([a-z]+)/);
+		let reason = unsupported_reason(m[1]);
+
+		push(out, {
+			tag:         m[6] ? urldecode(m[6]) : (m[2] + ':' + m[3]),
+			type:        m[1],
+			security:    sec ? sec[1] : 'none',
+			server:      m[2],
+			server_port: +m[3],
+			supported:   reason == null,
+			reason:      reason
+		});
+	}
+	return out;
+}
+
+function subscriptions() {
+	let r = sh('/usr/bin/mirax subs');
+	let out = [];
+	for (let line in split(r.output, '\n')) {
+		let m = match(line, /^(\*| ) ([^ ]+) +([0-9]+) +(.*)$/);
+		if (m)
+			push(out, { id: m[2], nodes: +m[3], name: trim(m[4]), active: m[1] == '*' });
+	}
+	return out;
+}
+
+const handlers = {
+
+	status: function() {
+		let st = sh(MIRAX + ' status');
+		let info = {};
+		for (let line in split(st.output, '\n')) {
+			let m = match(line, /^([a-z -]+):\s+(.*)$/);
+			if (m)
+				info[replace(trim(m[1]), /[ -]/g, '_')] = trim(m[2]);
+		}
+
+		let s = stat(NODES);
+		let g = stat(GEOSITE);
+
+		return {
+			enabled:      uci_get('main', 'enabled') == '1',
+			xray:         info.xray ?? 'unknown',
+			steering:     info.proxy ?? 'unknown',
+			active_node:  uci_get('main', 'active_node'),
+			node_count:   length(cached_nodes()),
+			subs:         subscriptions(),
+			fetched:      s ? s.mtime : 0,
+			geosite:      g ? g.size : 0,
+			subscription: uci_get('main', 'subscription_url') != ''
+		};
+	},
+
+	nodes: function() {
+		return {
+			nodes:  cached_nodes(),
+			active: uci_get('main', 'active_node'),
+			pings:  read_json('/tmp/mirax/pings.json', {}),
+			measuring: !!stat('/tmp/mirax/pings.running')
+		};
+	},
+
+	subs: function() {
+		return { subs: subscriptions() };
+	},
+
+	sub_add: function(req) {
+		if (!req.args?.url)
+			return { success: false, output: 'no url given' };
+		let r = sh(sprintf('/usr/bin/mirax sub add %s %s',
+		                   quote(req.args.name ?? 'subscription'), quote(req.args.url)));
+		return { success: r.code == 0, output: r.output };
+	},
+
+	sub_use: function(req) {
+		if (!req.args?.id)
+			return { success: false, output: 'no id given' };
+		let r = sh('/usr/bin/mirax sub use ' + quote(req.args.id));
+		return { success: r.code == 0, output: r.output };
+	},
+
+	sub_del: function(req) {
+		if (!req.args?.id)
+			return { success: false, output: 'no id given' };
+		let r = sh('/usr/bin/mirax sub del ' + quote(req.args.id));
+		return { success: r.code == 0, output: r.output };
+	},
+
+	// Measuring every node takes seconds per node, so it runs detached and
+	// the page polls `nodes` for results as they land.
+	ping_all: function() {
+		sh('(/usr/bin/mirax ping-all >/dev/null 2>&1 &) >/dev/null 2>&1');
+		return { success: true, started: true };
+	},
+
+	catalog: function() {
+		return read_json(CATALOG, { base_url: '', sets: [] });
+	},
+
+	switch_node: function(req) {
+		if (!req.args?.node)
+			return { success: false, output: 'no node given' };
+		let r = sh(MIRAX + ' switch ' + quote(req.args.node));
+		return { success: r.code == 0, output: r.output };
+	},
+
+	ping: function(req) {
+		if (!req.args?.node)
+			return { success: false, output: 'no node given' };
+		let r = sh(MIRAX + ' ping ' + quote(req.args.node));
+		let m = match(r.output, /([0-9]+) ms/);
+		return { success: r.code == 0, delay: m ? +m[1] : null, output: r.output };
+	},
+
+	update: function() { let r = sh(MIRAX + ' update'); return { success: r.code == 0, output: r.output }; },
+	apply:  function() { let r = sh(MIRAX + ' apply');  return { success: r.code == 0, output: r.output }; },
+	start:  function() { let r = sh(MIRAX + ' start');  return { success: r.code == 0, output: r.output }; },
+	stop:   function() { let r = sh(MIRAX + ' stop');   return { success: r.code == 0, output: r.output }; },
+
+	logs: function() {
+		let r = sh('logread -e mirax | tail -40; echo; echo "--- xray ---"; ' + MIRAX + ' log');
+		return { log: r.output };
+	}
+};
+
+const signatures = {
+	status:      {},
+	nodes:       {},
+	catalog:     {},
+	subs:        {},
+	sub_add:     { name: 'str', url: 'str' },
+	sub_use:     { id: 'str' },
+	sub_del:     { id: 'str' },
+	ping_all:    {},
+	switch_node: { node: 'str' },
+	ping:        { node: 'str' },
+	update:      {},
+	apply:       {},
+	start:       {},
+	stop:        {},
+	logs:        {}
+};
+
+if (ARGV[0] == 'list') {
+	printf('%.J\n', signatures);
+}
+else if (ARGV[0] == 'call') {
+	let name = ARGV[1];
+	let fn = handlers[name];
+
+	if (!fn) {
+		printf('%.J\n', { error: 'method not found' });
+		exit(1);
+	}
+
+	let input = stdin.read('all') || '';
+	let args = {};
+	if (trim(input) != '') {
+		try { args = json(input); } catch (e) { args = {}; }
+	}
+
+	printf('%.J\n', fn({ args: args }) ?? {});
+}
