@@ -291,6 +291,8 @@ return view.extend({
 				_('Управление Xray поверх подписки. Трафик из списков идёт через VPN, ' +
 				  'остальной — напрямую, где его обрабатывает zapret2.')),
 
+			actions.bar(function() { return self.refresh(); }),
+
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, _('Подписки')),
 				this.subsBox
@@ -314,9 +316,7 @@ return view.extend({
 					this.measureNote
 				]),
 				this.nodesBox
-			]),
-
-			actions.bar(function() { return self.refresh(); })
+			])
 		]);
 	},
 

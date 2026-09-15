@@ -84,7 +84,7 @@ return view.extend({
 
 		// The action bar belongs on every tab, not only on the overview.
 		return m.render().then(function(rendered) {
-			return E([], [ rendered, actions.bar() ]);
+			return E([], [ actions.bar(), rendered ]);
 		});
 	},
 

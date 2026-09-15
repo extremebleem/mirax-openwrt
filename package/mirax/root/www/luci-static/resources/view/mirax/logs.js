@@ -27,8 +27,8 @@ return view.extend({
 			E('h2', {}, _('Журнал')),
 			E('p', { 'class': 'cbi-section-descr' },
 				_('Последние записи mirax и лог Xray.')),
-			E('div', { 'class': 'cbi-section' }, box),
-			actions.bar()
+			actions.bar(),
+			E('div', { 'class': 'cbi-section' }, box)
 		]);
 	},
 

@@ -57,6 +57,9 @@ function task(label, fn) {
 	});
 }
 
+// The bar sits at the top of every tab: these are the actions you reach for,
+// and hunting for them under a long form is needless work.
+//
 // `after` is called once a command finishes, so a page can refresh itself.
 function bar(after) {
 	function run(label, fn) {
@@ -69,8 +72,10 @@ function bar(after) {
 	}
 
 	return E('div', {
-		'class': 'cbi-page-actions',
-		'style': 'display:flex;flex-wrap:wrap;gap:.5em;justify-content:flex-start'
+		'class': 'cbi-section',
+		'style': 'display:flex;flex-wrap:wrap;gap:.5em;align-items:center;' +
+		         'margin:0 0 1em 0;padding:.6em .8em;border-radius:6px;' +
+		         'border:1px solid var(--border-color-medium, #444)'
 	}, [
 		E('button', {
 			'class': 'cbi-button cbi-button-action',

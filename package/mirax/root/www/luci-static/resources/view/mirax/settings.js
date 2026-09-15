@@ -105,7 +105,7 @@ return view.extend({
 		o.datatype = 'port';
 
 		return m.render().then(function(rendered) {
-			return E([], [ rendered, actions.bar() ]);
+			return E([], [ actions.bar(), rendered ]);
 		});
 	},
 
