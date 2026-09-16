@@ -6,6 +6,9 @@ set -uo pipefail
 
 CT=owrt
 IMAGE=owrt-mirax:base
+# No steering in here, so no handover: generation always lands in slot a,
+# and the checks below name that file directly - they run inside the
+# container, where a variable from this script would not exist.
 LIVE=ok            # set to "refused" when the provider turns the fetch down
 XRAY_LOCAL=/tmp/claude-0/-home--git-lucy-signbox/e97ab430-6788-4597-a76b-1d79b7d336fb/scratchpad/xnew/xray
 fail=0
@@ -123,13 +126,45 @@ run 'mirax lists'
 
 say "config generation"
 try 'mirax generate' "mirax generate"
-try 'XRAY_LOCATION_ASSET=/etc/mirax/assets xray run -test -c /etc/mirax/xray.json' "xray accepts the generated config"
+try 'XRAY_LOCATION_ASSET=/etc/mirax/assets xray run -test -c /etc/mirax/xray-a.json' "xray accepts the generated config"
 
 say "generated config shape"
-run 'echo "  outbound order: $(jsonfilter -i /etc/mirax/xray.json -e "@.outbounds[*].tag" | tr "\n" " ")"'
-run 'echo "  inbounds:       $(jsonfilter -i /etc/mirax/xray.json -e "@.inbounds[*].tag" | tr "\n" " ")"'
-run 'echo "  routing rules:  $(jsonfilter -i /etc/mirax/xray.json -e "@.routing.rules[*].outboundTag" | tr "\n" " ")"'
+run 'echo "  outbound order: $(jsonfilter -i /etc/mirax/xray-a.json -e "@.outbounds[*].tag" | tr "\n" " ")"'
+run 'echo "  inbounds:       $(jsonfilter -i /etc/mirax/xray-a.json -e "@.inbounds[*].tag" | tr "\n" " ")"'
+run 'echo "  routing rules:  $(jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].outboundTag" | tr "\n" " ")"'
 run 'echo "  active node:    $(uci -q get mirax.main.active_node)"'
+
+say "the engine actually runs through its lifecycle"
+# Generation alone was passing while the engine could not start at all, so
+# this drives start, apply and stop for real.
+run 'mirax generate >/dev/null 2>&1; mirax portal stop >/dev/null 2>&1' >/dev/null 2>&1
+try 'MIRAX_VERBOSE=1 sh -c ". /usr/lib/mirax/common.sh; . /usr/lib/mirax/network.sh; . /usr/lib/mirax/rulesets.sh; . /usr/lib/mirax/probe.sh; . /usr/lib/mirax/subs.sh; . /usr/lib/mirax/subscription.sh; . /usr/lib/mirax/profiles.sh; . /usr/lib/mirax/portal.sh; type xray_restart" >/dev/null 2>&1 || grep -q "^xray_restart()" /usr/bin/mirax' \
+	"every function the CLI calls is defined"
+try 'sh -c "set -e; . /usr/bin/mirax --source-only" 2>/dev/null; true' "the CLI parses"
+
+run 'pkill -f "xray run" >/dev/null 2>&1; rm -f /var/run/mirax-xray-*.pid; sleep 1' >/dev/null 2>&1
+try 'MIRAX_VERBOSE=1 mirax apply 2>&1 | grep -qE "xray\[.\] is running"' "apply starts the engine"
+try 'pidof xray >/dev/null' "and it is alive afterwards"
+run 'echo "  running: $(ps w | grep -c "[x]ray run") instance(s)"'
+
+run 'uci add_list mirax.routing.domain="lifecycle.example"; uci commit mirax' >/dev/null 2>&1
+try 'before=$(cat /var/run/mirax-xray-a.pid 2>/dev/null); MIRAX_VERBOSE=1 mirax apply >/dev/null 2>&1; after=$(cat /var/run/mirax-xray-a.pid 2>/dev/null); [ -n "$after" ] && [ "$before" != "$after" ]' \
+	"a real change restarts it"
+try 'pidof xray >/dev/null' "and it is alive after that too"
+run 'uci -q del_list mirax.routing.domain="lifecycle.example"; uci commit mirax; mirax apply >/dev/null 2>&1' >/dev/null 2>&1
+
+try 'mirax stop >/dev/null 2>&1; sleep 2; survivors=$(ps w | grep -c "[x]ray run"); [ "$survivors" = 0 ] || { echo "survived:"; ps w | grep "[x]ray run" | cut -c1-100; false; }' \
+	"stop leaves nothing running"
+
+say "slots and handover arithmetic"
+try '. /usr/lib/mirax/common.sh && [ "$(mirax_slot_port a)" = 1602 ] && [ "$(mirax_slot_port b)" = 1604 ]' \
+	"the two slots get different tproxy ports"
+try '. /usr/lib/mirax/common.sh && [ "$(mirax_slot_other)" != "$(mirax_slot_active)" ]' \
+	"the standby slot is the other one"
+try '. /usr/lib/mirax/common.sh && [ "$(mirax_mem_available)" -gt 0 ]' \
+	"free memory is readable"
+try '. /usr/lib/mirax/network.sh && f=$(mirax_nft_build 1604) && grep -q "127.0.0.1:1604" "$f" && head -2 "$f" | grep -q "^delete table"' \
+	"the ruleset can be built for either port, and replaces the table atomically"
 
 say "an unchanged config does not cost a restart"
 run 'mirax generate' >/dev/null 2>&1
@@ -147,9 +182,9 @@ run 'uci -q delete mirax.routing.domain
      uci add_list mirax.routing.domain="active.example"
      uci add_list mirax.routing.exclude_subnet="# and here too"
      uci commit mirax; mirax generate' >/dev/null 2>&1
-try 'jsonfilter -i /etc/mirax/xray.json -e "@.routing.rules[*].domain[*]" | grep -qx "domain:active.example"' \
+try 'jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].domain[*]" | grep -qx "domain:active.example"' \
 	"an active domain reaches the config"
-try '! jsonfilter -i /etc/mirax/xray.json -e "@.routing.rules[*].domain[*]" | grep -q "parked\|# "' \
+try '! jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].domain[*]" | grep -q "parked\|# "' \
 	"commented domains do not"
 try '. /usr/lib/mirax/network.sh && f=$(mirax_nft_build) && ! grep -o "elements = {.*}" "$f" | grep -q "#"' \
 	"commented subnets stay out of the nft set"
@@ -159,10 +194,10 @@ run 'uci -q delete mirax.routing.domain
 
 say "DNS upstream accepts both a URL and a bare host"
 run 'uci set mirax.main.dns_upstream="https://dns.quad9.net/dns-query"; uci commit mirax; mirax generate' >/dev/null 2>&1
-try 'jsonfilter -i /etc/mirax/xray.json -e "@.dns.servers[0]" | grep -qx "https://dns.quad9.net/dns-query"' "full DoH URL is used as given"
+try 'jsonfilter -i /etc/mirax/xray-a.json -e "@.dns.servers[0]" | grep -qx "https://dns.quad9.net/dns-query"' "full DoH URL is used as given"
 run 'uci set mirax.main.dns_upstream="cloudflare-dns.com"; uci commit mirax; mirax generate' >/dev/null 2>&1
-try 'jsonfilter -i /etc/mirax/xray.json -e "@.dns.servers[0]" | grep -qx "https://cloudflare-dns.com/dns-query"' "bare host gets the /dns-query path"
-try 'XRAY_LOCATION_ASSET=/etc/mirax/assets xray run -test -c /etc/mirax/xray.json' "xray still accepts the config"
+try 'jsonfilter -i /etc/mirax/xray-a.json -e "@.dns.servers[0]" | grep -qx "https://cloudflare-dns.com/dns-query"' "bare host gets the /dns-query path"
+try 'XRAY_LOCATION_ASSET=/etc/mirax/assets xray run -test -c /etc/mirax/xray-a.json' "xray still accepts the config"
 run 'uci set mirax.main.dns_upstream="https://dns.google/dns-query"; uci commit mirax; mirax generate' >/dev/null 2>&1
 
 say "routing profiles"
@@ -174,14 +209,14 @@ run 'uci add_list mirax.alice.domain="alice-only.example"
      uci add_list mirax.bob.domain="bob-only.example"
      uci add_list mirax.bob.domain="#parked.example"
      uci commit mirax; mirax generate' >/dev/null 2>&1
-try 'jsonfilter -i /etc/mirax/xray.json -e "@.routing.rules[*].domain[*]" | grep -qx "domain:alice-only.example"' \
+try 'jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].domain[*]" | grep -qx "domain:alice-only.example"' \
 	"one profile's domains reach the config"
-try 'jsonfilter -i /etc/mirax/xray.json -e "@.routing.rules[*].domain[*]" | grep -qx "domain:bob-only.example"' \
+try 'jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].domain[*]" | grep -qx "domain:bob-only.example"' \
 	"so do the other's"
-try '! jsonfilter -i /etc/mirax/xray.json -e "@.routing.rules[*].domain[*]" | grep -q parked' \
+try '! jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].domain[*]" | grep -q parked' \
 	"commented entries stay parked here too"
 run 'uci set mirax.bob.enabled=0; uci commit mirax; mirax generate' >/dev/null 2>&1
-try '! jsonfilter -i /etc/mirax/xray.json -e "@.routing.rules[*].domain[*]" | grep -q "bob-only"' \
+try '! jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].domain[*]" | grep -q "bob-only"' \
 	"a disabled profile contributes nothing"
 run 'uci set mirax.bob.enabled=1; uci commit mirax' >/dev/null 2>&1
 

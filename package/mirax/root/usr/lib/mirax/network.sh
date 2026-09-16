@@ -32,10 +32,11 @@ _nft_set_elements() {
 	' -- "$1"
 }
 
+# $1 optional tproxy port; defaults to the active slot's.
 mirax_nft_build() {
 	local mark port lan file v4 v6
 	mark="$(mirax_get main route_mark 0x1602)"
-	port="$(mirax_get main tproxy_port 1602)"
+	port="${1:-$(mirax_slot_port "$(mirax_slot_active)")}"
 	lan="$(mirax_get main lan_device br-lan)"
 	file="$(mirax_nft_file)"
 
@@ -43,6 +44,12 @@ mirax_nft_build() {
 	v4="$(_nft_set_elements exclude_subnet)"
 
 	{
+		# Replace the table in a single transaction: without the delete the
+		# rules would be appended to the old ones, and doing the delete as a
+		# separate command would leave a gap where nothing is steered.
+		echo "table inet $NFT_TABLE"
+		echo "delete table inet $NFT_TABLE"
+		echo
 		echo "table inet $NFT_TABLE {"
 		echo "	set bypass4 {"
 		echo "		type ipv4_addr"
@@ -73,16 +80,35 @@ mirax_nft_build() {
 	echo "$file"
 }
 
+# $1 optional tproxy port.
 mirax_nft_apply() {
 	local file
-	file="$(mirax_nft_build)"
+	file="$(mirax_nft_build "${1:-}")"
 
 	nft -c -f "$file" || mirax_die "generated nftables ruleset is invalid ($file)"
 
-	nft delete table inet "$NFT_TABLE" 2>/dev/null
 	nft -f "$file" || mirax_die "failed to load nftables ruleset"
 
 	mirax_log "nftables table inet $NFT_TABLE loaded"
+}
+
+# Repoint steering at another tproxy port without a gap: the chain is
+# replaced in one nft transaction, so no packet sees an empty table.
+mirax_nft_retarget() {
+	local port="$1" file
+
+	mirax_steering_active || return 1
+
+	file="$(mirax_nft_build "$port")"
+	nft -c -f "$file" || { mirax_err "retarget ruleset is invalid"; return 1; }
+
+	if nft -f "$file"; then
+		mirax_log "steering now points at 127.0.0.1:$port"
+		return 0
+	fi
+
+	mirax_err "could not repoint steering to $port"
+	return 1
 }
 
 mirax_nft_clear() {

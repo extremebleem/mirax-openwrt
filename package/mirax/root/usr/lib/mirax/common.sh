@@ -10,10 +10,65 @@ MIRAX_GEN_BOOTSTRAP='/usr/share/mirax/gen-bootstrap.uc'
 MIRAX_CATALOG='/usr/share/mirax/catalog.json'
 
 XRAY_BIN='/usr/bin/xray'
-XRAY_CONFIG="$MIRAX_DIR/xray.json"
-XRAY_BACKUP="$MIRAX_DIR/xray.json.bak"
-XRAY_PIDFILE='/var/run/mirax-xray.pid'
 XRAY_LOG='/tmp/mirax/xray.log'
+
+# Two slots so a config change can be handed over instead of cut: the new
+# engine is raised beside the old one on its own tproxy port, traffic is
+# repointed, and only then does the old one go. The second process exists
+# for the few seconds of the handover, not permanently.
+XRAY_SLOT_FILE='/var/run/mirax/slot'
+XRAY_LEGACY_PIDFILE='/var/run/mirax-xray.pid'
+
+mirax_slot_active() {
+	local slot
+	slot="$(cat "$XRAY_SLOT_FILE" 2>/dev/null)"
+	case "$slot" in
+		a|b) echo "$slot" ;;
+		*)   echo a ;;
+	esac
+}
+
+mirax_slot_other() {
+	[ "$(mirax_slot_active)" = a ] && echo b || echo a
+}
+
+mirax_slot_set() {
+	mkdir -p "$(dirname "$XRAY_SLOT_FILE")"
+	printf '%s\n' "$1" > "$XRAY_SLOT_FILE"
+}
+
+mirax_slot_config()  { echo "$MIRAX_DIR/xray-$1.json"; }
+mirax_slot_pidfile() { echo "/var/run/mirax-xray-$1.pid"; }
+mirax_slot_log()     { echo "/tmp/mirax/xray-$1.log"; }
+
+mirax_slot_port() {
+	local base
+	base="$(mirax_get main tproxy_port 1602)"
+	[ "$1" = a ] && echo "$base" || echo "$((base + 2))"
+}
+
+# Memory headroom for a second engine, in MB. MemAvailable already counts
+# the cache the kernel would drop, so it is the honest number here.
+mirax_mem_available() {
+	awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null
+}
+
+# There is no swap on this box, so running out of memory means the OOM killer
+# picks a victim by score - and hostapd and dnsmasq sit close behind xray on
+# that list. A standby engine is marked as the preferred victim so that a
+# handover which does not fit costs the newcomer, never the Wi-Fi.
+mirax_oom_bias() {
+	local pid="$1" value="$2"
+	[ -n "$pid" ] || return 1
+	echo "$value" > "/proc/$pid/oom_score_adj" 2>/dev/null
+}
+
+mirax_slot_rss() {
+	local pid
+	pid="$(cat "$(mirax_slot_pidfile "$1")" 2>/dev/null)" || return 1
+	[ -n "$pid" ] || return 1
+	awk '/^VmRSS:/ { print int($2 / 1024) }' "/proc/$pid/status" 2>/dev/null
+}
 
 NFT_TABLE='mirax'
 
@@ -78,13 +133,22 @@ mirax_xray_env() {
 	export XRAY_LOCATION_ASSET
 }
 
-mirax_xray_pid() {
-	local pid
-	[ -f "$XRAY_PIDFILE" ] || return 1
-	pid="$(cat "$XRAY_PIDFILE" 2>/dev/null)"
+mirax_slot_pid() {
+	local pid file
+	file="$(mirax_slot_pidfile "$1")"
+	[ -f "$file" ] || return 1
+	pid="$(cat "$file" 2>/dev/null)"
 	[ -n "$pid" ] || return 1
 	kill -0 "$pid" 2>/dev/null || return 1
 	echo "$pid"
+}
+
+mirax_slot_running() {
+	mirax_slot_pid "$1" >/dev/null
+}
+
+mirax_xray_pid() {
+	mirax_slot_pid "$(mirax_slot_active)"
 }
 
 mirax_xray_running() {
@@ -94,13 +158,14 @@ mirax_xray_running() {
 # Wait for the tproxy inbound to accept connections, then make sure the
 # process is still the same one a moment later - a config Xray parses but
 # cannot serve shows up as an immediate exit, not as a startup error.
+# $1 slot
 mirax_xray_stable() {
 	local i pid1 pid2 port
-	port="$(mirax_get main tproxy_port 1602)"
+	port="$(mirax_slot_port "${1:-$(mirax_slot_active)}")"
 
 	i=0
 	while [ "$i" -lt 15 ]; do
-		pid1="$(mirax_xray_pid)" || pid1=''
+		pid1="$(mirax_slot_pid "${1:-$(mirax_slot_active)}")" || pid1=''
 		if [ -n "$pid1" ] && netstat -lnt 2>/dev/null | grep -q ":$port[[:space:]]"; then
 			break
 		fi
@@ -112,7 +177,7 @@ mirax_xray_stable() {
 
 	sleep 3
 
-	pid2="$(mirax_xray_pid)" || { mirax_err "xray exited after starting"; return 1; }
+	pid2="$(mirax_slot_pid "${1:-$(mirax_slot_active)}")" || { mirax_err "xray exited after starting"; return 1; }
 	[ "$pid1" = "$pid2" ] || { mirax_err "xray is restarting in a loop"; return 1; }
 
 	return 0

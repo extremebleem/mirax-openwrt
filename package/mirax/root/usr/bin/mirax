@@ -44,83 +44,193 @@ USAGE
 
 # ---- xray lifecycle --------------------------------------------------------
 
+# $1 slot
+xray_start_slot() {
+    local slot="$1" pid cfg
+
+    mirax_slot_running "$slot" && return 0
+
+    [ -x "$XRAY_BIN" ] || mirax_die "$XRAY_BIN is missing - install the Xray binary first"
+
+    cfg="$(mirax_slot_config "$slot")"
+    [ -s "$cfg" ] || mirax_die "no config for slot $slot - run 'mirax generate' first"
+
+    mirax_init
+    mirax_xray_env
+
+    "$XRAY_BIN" run -c "$cfg" >"$(mirax_slot_log "$slot")" 2>&1 &
+    pid=$!
+    echo "$pid" > "$(mirax_slot_pidfile "$slot")"
+
+    if mirax_xray_stable "$slot"; then
+        mirax_log "xray[$slot] is running on port $(mirax_slot_port "$slot") (pid $pid)"
+        return 0
+    fi
+
+    tail -6 "$(mirax_slot_log "$slot")" 2>/dev/null | cut -c1-240 >&2
+    xray_stop_slot "$slot"
+    return 1
+}
+
+# $1 slot
+xray_stop_slot() {
+    local slot="$1" pid
+
+    pid="$(mirax_slot_pid "$slot")" || { rm -f "$(mirax_slot_pidfile "$slot")"; return 0; }
+
+    kill "$pid" 2>/dev/null
+    sleep 1
+    kill -0 "$pid" 2>/dev/null && { sleep 2; kill -9 "$pid" 2>/dev/null; }
+    rm -f "$(mirax_slot_pidfile "$slot")"
+    mirax_log "xray[$slot] stopped"
+}
+
 xray_start() {
-	local pid
-
-	mirax_xray_running && return 0
-
-	[ -x "$XRAY_BIN" ] || mirax_die "$XRAY_BIN is missing - install the Xray binary first"
-	[ -s "$XRAY_CONFIG" ] || mirax_die "no config - run 'mirax generate' first"
-
-	mirax_init
-	mirax_xray_env
-
-	"$XRAY_BIN" run -c "$XRAY_CONFIG" >"$XRAY_LOG" 2>&1 &
-	pid=$!
-	echo "$pid" > "$XRAY_PIDFILE"
-
-	if mirax_xray_stable; then
-		mirax_log "xray is running (pid $pid)"
-		return 0
-	fi
-
-	tail -6 "$XRAY_LOG" 2>/dev/null | cut -c1-240 >&2
-	xray_stop
-	return 1
+    xray_start_slot "$(mirax_slot_active)"
 }
 
 xray_stop() {
-	local pid
-	pid="$(mirax_xray_pid)" || { rm -f "$XRAY_PIDFILE"; return 0; }
+    local legacy pid
 
-	kill "$pid" 2>/dev/null
-	sleep 1
-	kill -0 "$pid" 2>/dev/null && { sleep 2; kill -9 "$pid" 2>/dev/null; }
-	rm -f "$XRAY_PIDFILE"
-	mirax_log "xray stopped"
+    xray_stop_slot a
+    xray_stop_slot b
+
+    # An engine from before slots existed would otherwise be left behind.
+    legacy="$(cat "$XRAY_LEGACY_PIDFILE" 2>/dev/null)"
+    if [ -n "$legacy" ] && kill -0 "$legacy" 2>/dev/null; then
+        kill "$legacy" 2>/dev/null
+        mirax_log "stopped the engine left over from the single-slot layout"
+    fi
+    rm -f "$XRAY_LEGACY_PIDFILE"
+
+    # Anything of ours that outlived its pidfile - a crash, a kill -9, an
+    # interrupted handover - still holds a port and would answer with a
+    # stale config, so sweep by what it was started with.
+    for pid in $(ps w 2>/dev/null \
+                 | grep -E "[x]ray run -c ($MIRAX_DIR/xray-|/tmp/mirax/bootstrap)" \
+                 | awk '{print $1}'); do
+        kill "$pid" 2>/dev/null
+        mirax_log "swept an orphaned engine (pid $pid)"
+    done
 }
 
-# Traffic is held - dropped rather than refused - for the whole window, so
-# clients pause instead of seeing the connection die.
+# Is there room to run a second engine for the length of a handover?
+handover_possible() {
+    local avail need
+
+    [ "$(mirax_get main handover 1)" = '1' ] || return 1
+    mirax_steering_active || return 1
+    mirax_xray_running || return 1
+
+    # What matters is what a *fresh* engine costs while it starts, not what
+    # the running one has grown to over hours of traffic - the old one is
+    # still holding its own memory, we only need room beside it. Measured on
+    # this router: ~28MB at startup against ~59MB after a while.
+    need=$(($(mirax_get main handover_need 30) + $(mirax_get main handover_margin 20)))
+    avail="$(mirax_mem_available)"
+    [ -n "$avail" ] || return 1
+
+    if [ "$avail" -lt "$need" ]; then
+        mirax_log "only ${avail}MB free, a handover needs ~${need}MB - restarting in place instead"
+        return 1
+    fi
+
+    return 0
+}
+
+# Raise the new engine beside the old one, move traffic across, let the old
+# one finish what it was carrying. Connections in flight survive the switch;
+# only what is still open when the drain ends is cut.
+xray_handover() {
+    local from to port drain
+
+    from="$(mirax_slot_active)"
+    to="$(mirax_slot_other)"
+    port="$(mirax_slot_port "$to")"
+    drain="$(mirax_get main drain_seconds 8)"
+
+    xray_stop_slot "$to"
+
+    if ! xray_start_slot "$to"; then
+        mirax_err "the new engine would not start - leaving the running one alone"
+        return 1
+    fi
+
+    # Until it takes over, the newcomer is the one the kernel should sacrifice.
+    mirax_oom_bias "$(mirax_slot_pid "$to")" 800
+
+    if ! mirax_nft_retarget "$port"; then
+        xray_stop_slot "$to"
+        return 1
+    fi
+
+    mirax_slot_set "$to"
+    # It carries the traffic now, so it is no longer the expendable one.
+    mirax_oom_bias "$(mirax_slot_pid "$to")" 0
+    mirax_log "handover $from -> $to, draining the old engine for ${drain}s"
+
+    ( sleep "$drain"; ) >/dev/null 2>&1
+    xray_stop_slot "$from"
+
+    return 0
+}
+
+# Prefer handing over to a second engine: connections in flight survive that.
+# Only when there is no room for one does the restart happen in place, with
+# traffic held - dropped rather than refused - so clients wait instead of
+# getting an error.
 xray_restart() {
-	local rc
+    local rc
 
-	mirax_hold_up
-	xray_stop
-	xray_start
-	rc=$?
-	mirax_hold_down
+    if handover_possible; then
+        xray_handover && return 0
+        mirax_err "handover failed, falling back to a restart in place"
+    fi
 
-	return "$rc"
+    mirax_hold_up
+    xray_stop
+    xray_start
+    rc=$?
+    mirax_hold_down
+
+    return "$rc"
 }
 
 # ---- commands --------------------------------------------------------------
 
 cmd_generate() {
-	local active
+	local active target running_cfg
 
 	[ -s "$MIRAX_NODES" ] || mirax_die "no cached subscription - run 'mirax update' first"
 
 	mirax_init
 	mirax_xray_env
 
-	active="$("$MIRAX_GEN" "$TMP_CONFIG")" || mirax_die "config generation failed"
+	# Generate for whichever slot will carry it: during a handover that is
+	# the standby, otherwise the one already running.
+	target="$(mirax_slot_active)"
+	handover_possible && target="$(mirax_slot_other)"
 
-	"$XRAY_BIN" run -test -c "$TMP_CONFIG" >/dev/null 2>&1 \
+	active="$("$MIRAX_GEN" "$TMP_CONFIG" "$(mirax_slot_port "$target")")" \
+		|| mirax_die "config generation failed"
+
+	XRAY_LOCATION_ASSET="$MIRAX_ASSETS" "$XRAY_BIN" run -test -c "$TMP_CONFIG" >/dev/null 2>&1 \
 		|| mirax_die "xray rejected the generated config"
 
-	# Restarting cuts every connection, so do not do it for a config that
-	# came out identical - saving an unchanged form should cost nothing.
-	if [ -s "$XRAY_CONFIG" ] && cmp -s "$TMP_CONFIG" "$XRAY_CONFIG"; then
+	# Restarting cuts connections, so do not do it for a config that came out
+	# identical. Compare against what the running engine was given, ignoring
+	# the tproxy port, which differs purely because of the slot.
+	running_cfg="$(mirax_slot_config "$(mirax_slot_active)")"
+	if [ -s "$running_cfg" ] && \
+	   [ "$(sed "s/$(mirax_slot_port "$target")/PORT/" "$TMP_CONFIG" | md5sum)" = \
+	     "$(sed "s/$(mirax_slot_port "$(mirax_slot_active)")/PORT/" "$running_cfg" | md5sum)" ]; then
 		rm -f "$TMP_CONFIG"
 		mirax_log "config unchanged, keeping the engine running"
 		return 10
 	fi
 
-	[ -f "$XRAY_CONFIG" ] && cp "$XRAY_CONFIG" "$XRAY_BACKUP"
-
-	cp "$TMP_CONFIG" "$XRAY_CONFIG"
-	chmod 600 "$XRAY_CONFIG"
+	cp "$TMP_CONFIG" "$(mirax_slot_config "$target")"
+	chmod 600 "$(mirax_slot_config "$target")"
 	rm -f "$TMP_CONFIG"
 
 	if [ "$(mirax_get main active_node)" != "$active" ]; then
@@ -139,11 +249,9 @@ cmd_rollback() {
 		mirax_steering_down
 	fi
 
-	[ -f "$XRAY_BACKUP" ] || return 1
-
-	mirax_err "restoring the previous config"
-	cp "$XRAY_BACKUP" "$XRAY_CONFIG"
-	xray_restart
+	# The previous engine's config is still on disk in the other slot.
+	mirax_err "falling back to the last config that ran"
+	xray_start_slot "$(mirax_slot_active)"
 }
 
 cmd_apply() {
@@ -216,7 +324,13 @@ cmd_stop() {
 
 cmd_status() {
 	printf 'enabled:      %s\n' "$(mirax_enabled && echo yes || echo no)"
-	printf 'xray:         %s\n' "$(mirax_xray_running && echo "running (pid $(mirax_xray_pid))" || echo stopped)"
+	local slot rss
+	slot="$(mirax_slot_active)"
+	rss="$(mirax_slot_rss "$slot" 2>/dev/null)"
+
+	printf 'xray:         %s\n' "$(mirax_xray_running \
+		&& echo "running (slot $slot, port $(mirax_slot_port "$slot"), ${rss:-?}MB)" \
+		|| echo stopped)"
 	printf 'proxy:        %s\n' "$(mirax_steering_active && echo active || echo inactive)"
 	printf 'active node:  %s\n' "$(mirax_get main active_node '-')"
 	printf 'subscription: %s\n' "$(mirax_sub_active >/dev/null 2>&1 \

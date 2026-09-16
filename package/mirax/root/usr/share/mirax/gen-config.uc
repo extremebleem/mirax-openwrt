@@ -20,6 +20,10 @@ const TAG_DNS    = 'dns-out';
 
 let out_path = length(ARGV) ? ARGV[0] : '/tmp/mirax/config.json';
 
+// The tproxy port may be overridden so a second engine can be raised beside
+// the running one during a handover.
+let port_override = (length(ARGV) > 1 && ARGV[1] != '') ? +ARGV[1] : null;
+
 let uci = cursor();
 uci.load('mirax');
 
@@ -311,7 +315,7 @@ let doh_hosts = {
 let inbounds = [ {
 	tag: 'tproxy-in',
 	listen: '127.0.0.1',
-	port: +opt('main', 'tproxy_port', '1602'),
+	port: port_override ?? +opt('main', 'tproxy_port', '1602'),
 	protocol: 'dokodemo-door',
 	settings: { network: 'tcp,udp', followRedirect: true },
 	streamSettings: { sockopt: { tproxy: 'tproxy' } },
