@@ -38,6 +38,24 @@ mirax_die() {
 	exit 1
 }
 
+# Write stdin to a file only when it differs. Returns 0 when the file
+# changed, 1 when it was already right - so callers can skip restarting a
+# service that has nothing new to read. dnsmasq in particular has to be
+# restarted, not reloaded, and that briefly breaks name resolution.
+mirax_write_if_changed() {
+	local file="$1" tmp="$1.mirax-new"
+
+	cat > "$tmp" || return 2
+
+	if [ -f "$file" ] && cmp -s "$tmp" "$file"; then
+		rm -f "$tmp"
+		return 1
+	fi
+
+	mv "$tmp" "$file"
+	return 0
+}
+
 mirax_get() {
 	# mirax_get <section> <option> [default]
 	local v

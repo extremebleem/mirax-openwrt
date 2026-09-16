@@ -131,6 +131,15 @@ run 'echo "  inbounds:       $(jsonfilter -i /etc/mirax/xray.json -e "@.inbounds
 run 'echo "  routing rules:  $(jsonfilter -i /etc/mirax/xray.json -e "@.routing.rules[*].outboundTag" | tr "\n" " ")"'
 run 'echo "  active node:    $(uci -q get mirax.main.active_node)"'
 
+say "an unchanged config does not cost a restart"
+run 'mirax generate' >/dev/null 2>&1
+try 'MIRAX_VERBOSE=1 mirax generate 2>&1 | grep -q "config unchanged"' \
+	"regenerating identical output is recognised"
+run 'uci add_list mirax.routing.domain="restart-trigger.example"; uci commit mirax' >/dev/null 2>&1
+try '! MIRAX_VERBOSE=1 mirax generate 2>&1 | grep -q "config unchanged"' \
+	"a real change is not mistaken for one"
+run 'uci -q del_list mirax.routing.domain="restart-trigger.example"; uci commit mirax; mirax generate' >/dev/null 2>&1
+
 say "commented entries are parked, not applied"
 run 'uci -q delete mirax.routing.domain
      uci add_list mirax.routing.domain="# a note"

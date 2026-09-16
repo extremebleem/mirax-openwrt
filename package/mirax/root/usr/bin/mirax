@@ -80,9 +80,18 @@ xray_stop() {
 	mirax_log "xray stopped"
 }
 
+# Traffic is held - dropped rather than refused - for the whole window, so
+# clients pause instead of seeing the connection die.
 xray_restart() {
+	local rc
+
+	mirax_hold_up
 	xray_stop
 	xray_start
+	rc=$?
+	mirax_hold_down
+
+	return "$rc"
 }
 
 # ---- commands --------------------------------------------------------------
@@ -99,6 +108,14 @@ cmd_generate() {
 
 	"$XRAY_BIN" run -test -c "$TMP_CONFIG" >/dev/null 2>&1 \
 		|| mirax_die "xray rejected the generated config"
+
+	# Restarting cuts every connection, so do not do it for a config that
+	# came out identical - saving an unchanged form should cost nothing.
+	if [ -s "$XRAY_CONFIG" ] && cmp -s "$TMP_CONFIG" "$XRAY_CONFIG"; then
+		rm -f "$TMP_CONFIG"
+		mirax_log "config unchanged, keeping the engine running"
+		return 10
+	fi
 
 	[ -f "$XRAY_CONFIG" ] && cp "$XRAY_CONFIG" "$XRAY_BACKUP"
 
@@ -130,9 +147,19 @@ cmd_rollback() {
 }
 
 cmd_apply() {
+	local rc
+
 	mirax_rulesets_sync || true
-	cmd_generate || return 1
-	xray_restart || { cmd_rollback; return 1; }
+
+	cmd_generate
+	rc=$?
+
+	case "$rc" in
+		0)  xray_restart || { cmd_rollback; return 1; } ;;
+		10) mirax_xray_running || { xray_start || { cmd_rollback; return 1; } } ;;
+		*)  return 1 ;;
+	esac
+
 	mirax_enabled && mirax_steering_up
 	return 0
 }
@@ -171,8 +198,14 @@ cmd_start() {
 	mirax_enabled || mirax_die "mirax is disabled (uci set mirax.main.enabled=1)"
 	[ -s "$MIRAX_NODES" ] || mirax_fetch_subscription
 	mirax_rulesets_sync || true
-	cmd_generate || return 1
-	xray_restart || { cmd_rollback; return 1; }
+
+	cmd_generate
+	case "$?" in
+		0)  xray_restart || { cmd_rollback; return 1; } ;;
+		10) mirax_xray_running || { xray_start || { cmd_rollback; return 1; } } ;;
+		*)  return 1 ;;
+	esac
+
 	mirax_steering_up
 }
 
@@ -221,8 +254,12 @@ cmd_switch() {
 	uci set "mirax.main.active_node=$node"
 	uci commit mirax
 
-	cmd_generate || return 1
-	xray_restart || { cmd_rollback; return 1; }
+	cmd_generate
+	case "$?" in
+		0)  xray_restart || { cmd_rollback; return 1; } ;;
+		10) : ;;
+		*)  return 1 ;;
+	esac
 
 	mirax_log "switched to $node"
 }
@@ -266,7 +303,8 @@ cmd_log() {
 
 case "$1" in
 	update)   shift; cmd_update "$@" ;;
-	generate) cmd_generate ;;
+	# 10 means "nothing to do", which is a success for a caller.
+	generate) cmd_generate; rc=$?; [ "$rc" = 10 ] && rc=0; exit "$rc" ;;
 	apply)    cmd_apply ;;
 	start)    cmd_start ;;
 	stop)     cmd_stop ;;
