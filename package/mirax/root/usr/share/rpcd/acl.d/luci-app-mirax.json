@@ -14,7 +14,7 @@
 			"ubus": {
 				"luci.mirax": [
 					"switch_node", "ping", "ping_all",
-					"update", "apply", "start", "stop",
+					"update", "apply", "start", "stop", "save_apply",
 					"sub_add", "sub_use", "sub_del"
 				],
 				"luci": [ "setInitAction" ],

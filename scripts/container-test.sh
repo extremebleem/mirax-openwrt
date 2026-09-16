@@ -156,6 +156,22 @@ run 'uci -q del_list mirax.routing.domain="lifecycle.example"; uci commit mirax;
 try 'mirax stop >/dev/null 2>&1; sleep 2; survivors=$(ps w | grep -c "[x]ray run"); [ "$survivors" = 0 ] || { echo "survived:"; ps w | grep "[x]ray run" | cut -c1-100; false; }' \
 	"stop leaves nothing running"
 
+say "Save & Apply from LuCI reaches the engine"
+# LuCI stages edits into /tmp/.uci and only its own apply commits them, so a
+# page that applies by itself has to commit too - otherwise the change sits
+# there as "unsaved" and never reaches the config.
+run 'uci -q delete mirax.routing.domain; uci commit mirax; mirax generate' >/dev/null 2>&1
+run 'uci set mirax.routing.domain="staged-by-luci.example"' >/dev/null 2>&1
+try 'uci changes mirax | grep -q staged-by-luci' "an edit stages without committing"
+try '! grep -q "staged-by-luci" /etc/config/mirax' "and is not in the config yet"
+try 'echo "{}" | /usr/libexec/rpcd/luci.mirax call save_apply | grep -q "\"success\": true"' \
+	"save_apply commits and rebuilds"
+try 'grep -q "staged-by-luci" /etc/config/mirax' "the edit landed in the config"
+try 'jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].domain[*]" | grep -qx "domain:staged-by-luci.example"' \
+	"and reached the generated Xray config"
+try '[ -z "$(uci changes mirax)" ]' "nothing is left pending"
+run 'uci -q delete mirax.routing.domain; uci commit mirax; mirax generate' >/dev/null 2>&1
+
 say "slots and handover arithmetic"
 try '. /usr/lib/mirax/common.sh && [ "$(mirax_slot_port a)" = 1602 ] && [ "$(mirax_slot_port b)" = 1604 ]' \
 	"the two slots get different tproxy ports"

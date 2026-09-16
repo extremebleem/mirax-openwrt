@@ -15,6 +15,7 @@ var call = {
 	logs:      rpc.declare({ object: 'luci.mirax', method: 'logs' }),
 	update:    rpc.declare({ object: 'luci.mirax', method: 'update' }),
 	apply:     rpc.declare({ object: 'luci.mirax', method: 'apply' }),
+	saveApply: rpc.declare({ object: 'luci.mirax', method: 'save_apply' }),
 	start:     rpc.declare({ object: 'luci.mirax', method: 'start' }),
 	stop:      rpc.declare({ object: 'luci.mirax', method: 'stop' }),
 	pingAll:   rpc.declare({ object: 'luci.mirax', method: 'ping_all' }),

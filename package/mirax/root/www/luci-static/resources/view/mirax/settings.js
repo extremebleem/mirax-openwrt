@@ -109,24 +109,16 @@ return view.extend({
 		});
 	},
 
+	// handleSave only stages the edits; the base implementation commits them
+	// through ui.changes.apply. This does the committing on the router and
+	// rebuilds the engine in the same step, so the two cannot get out of
+	// order, then reloads so the page stops showing pending changes.
 	handleSaveApply: function(ev, mode) {
 		return this.handleSave(ev).then(function() {
-			ui.showModal(_('Применение'), [
-				E('p', { 'class': 'spinning' }, _('Перестраиваю конфиг Xray...'))
-			]);
-			return call.apply();
+			return actions.task(_('Применение'), call.saveApply);
 		}).then(function(res) {
-			ui.hideModal();
 			if (res && res.success)
-				ui.addNotification(null, E('p', _('Настройки применены')), 'info');
-			else
-				ui.addNotification(null, [
-					E('p', _('Не удалось применить конфиг')),
-					E('pre', {}, (res && res.output) ? res.output : _('нет вывода'))
-				], 'error');
-		}).catch(function(err) {
-			ui.hideModal();
-			ui.addNotification(null, E('p', err.message), 'error');
-		});
+				window.setTimeout(function() { window.location.reload(); }, 600);
+		}).catch(function() {});
 	}
 });

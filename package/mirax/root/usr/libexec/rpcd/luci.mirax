@@ -209,6 +209,19 @@ const handlers = {
 		return { success: r.code == 0, delay: m ? +m[1] : null, output: r.output };
 	},
 
+	// LuCI stages form edits into the shared /tmp/.uci and its own
+	// Save & Apply is what commits them. A page that does its own applying
+	// has to commit them too, or the edits sit there as pending changes and
+	// nothing reaches the engine.
+	save_apply: function() {
+		let c = sh('uci commit mirax');
+		if (c.code != 0)
+			return { success: false, output: c.output };
+
+		let r = sh(MIRAX + ' apply');
+		return { success: r.code == 0, output: r.output };
+	},
+
 	update: function() { let r = sh(MIRAX + ' update'); return { success: r.code == 0, output: r.output }; },
 	apply:  function() { let r = sh(MIRAX + ' apply');  return { success: r.code == 0, output: r.output }; },
 	start:  function() { let r = sh(MIRAX + ' start');  return { success: r.code == 0, output: r.output }; },
@@ -229,6 +242,7 @@ const signatures = {
 	sub_use:     { id: 'str' },
 	sub_del:     { id: 'str' },
 	ping_all:    {},
+	save_apply:  {},
 	switch_node: { node: 'str' },
 	ping:        { node: 'str' },
 	update:      {},
