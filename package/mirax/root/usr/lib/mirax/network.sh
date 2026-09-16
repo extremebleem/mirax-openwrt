@@ -61,8 +61,15 @@ mirax_nft_build() {
 		echo "	chain prerouting {"
 		echo "		type filter hook prerouting priority mangle; policy accept;"
 		echo
-		echo "		# packets belonging to an existing tproxy socket"
-		echo "		meta l4proto { tcp, udp } socket transparent 1 meta mark set $mark accept"
+		# TCP only, deliberately. For TCP this is the usual divert shortcut:
+		# packets of an accepted connection go straight to their socket. For
+		# UDP it breaks the flow - xray opens a transparent socket bound to
+		# the original destination to answer from, every later packet of the
+		# same flow matches that socket instead of the tproxy listener, and
+		# xray never reads from it. Only the first datagram of any UDP flow
+		# would get a reply: DNS, QUIC, games and WebRTC all silently die.
+		echo "		# packets of an accepted TCP connection go straight to their socket"
+		echo "		meta l4proto tcp socket transparent 1 meta mark set $mark accept"
 		echo
 		echo "		# only steer traffic coming from the LAN"
 		echo "		iifname != \"$lan\" return"
@@ -201,8 +208,10 @@ mirax_hold_up() {
 		echo "	chain hold {"
 		echo "		type filter hook prerouting priority mangle - 5; policy accept;"
 		echo
-		echo "		# packets of a connection that still has a live socket"
-		echo "		meta l4proto { tcp, udp } socket transparent 1 return"
+		# Same reasoning as in the steering chain: matching UDP here would
+		# single out the reply socket rather than the flow.
+		echo "		# packets of a TCP connection that still has a live socket"
+		echo "		meta l4proto tcp socket transparent 1 return"
 		echo
 		echo "		iifname != \"$lan\" return"
 		echo "		fib daddr type local return"

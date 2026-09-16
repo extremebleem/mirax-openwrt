@@ -326,6 +326,23 @@ try 'echo "{}" | /usr/libexec/rpcd/luci.mirax call nodes | grep -q "hysteria2"' 
 run 'echo "{}" | /usr/libexec/rpcd/luci.mirax call nodes | grep -A2 "\"hy2\"" | sed "s/^/  /"'
 run 'sed -i "/^hy2:/d" /etc/mirax/nodes.txt'
 
+say "the socket shortcut is TCP-only"
+# With UDP in that match, xray's transparent reply socket swallows every
+# datagram after the first: DNS, QUIC, games and voice all die quietly while
+# TCP looks fine. Regression guard.
+try '. /usr/lib/mirax/network.sh && f=$(mirax_nft_build) && grep -q "meta l4proto tcp socket transparent 1" "$f"' \
+	"the divert rule matches TCP only"
+try '. /usr/lib/mirax/network.sh && f=$(mirax_nft_build) && ! grep -qE "l4proto \{ *tcp, *udp *\} socket transparent" "$f"' \
+	"and never both protocols"
+try '. /usr/lib/mirax/network.sh && f=$(mirax_nft_build) && grep -q "meta l4proto udp counter tproxy" "$f"' \
+	"UDP still reaches tproxy on every packet"
+# The hold file only exists while steering is up, which it never is here,
+# so check the shape the script would emit.
+try 'grep -q "l4proto tcp socket transparent 1 return" /usr/lib/mirax/network.sh' \
+	"the hold chain has the same shape"
+try '! grep -q "l4proto { tcp, udp } socket transparent" /usr/lib/mirax/network.sh' \
+	"neither chain matches UDP on the socket shortcut"
+
 say "nftables ruleset"
 # The `socket` expression needs nft_socket, which the WSL kernel under this
 # container does not provide; the router has it, so check the rest here.
