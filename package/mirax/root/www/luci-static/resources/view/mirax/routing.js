@@ -82,6 +82,31 @@ return view.extend({
 			_('Всегда напрямую, даже если попали в список выше.'),
 			'10.0.0.0/8\n192.168.0.0/16');
 
+		// Per-person lists. They are merged into the same Xray config, but
+		// each is edited on its own - here, or from its page on the local
+		// domain, so nobody has to open the router admin panel.
+		var portal = uci.get('mirax', 'main', 'portal_domain') || 'mirax.cfg';
+
+		s = m.section(form.TypedSection, 'profile', _('Профили'),
+			_('Отдельный список для каждого. Страница профиля открывается ' +
+			  'по адресу <идентификатор>.' + portal + ' — идентификатор секции ' +
+			  'и есть имя хоста, поэтому только строчные латинские буквы, ' +
+			  'цифры и дефис.'));
+		s.addremove = true;
+		s.anonymous = false;
+		s.addbtntitle = _('Добавить профиль');
+		s.nodescriptions = true;
+
+		o = s.option(form.Value, 'name', _('Кто это'));
+		o.placeholder = _('Имя');
+
+		o = s.option(form.Flag, 'enabled', _('Учитывать'));
+		o.default = '1';
+		o.rmempty = false;
+
+		textList(s, 'domain', _('Домены через VPN'), null, 'example.com');
+		textList(s, 'subnet', _('Подсети через VPN'), null, '203.0.113.0/24');
+
 		// The action bar belongs on every tab, not only on the overview.
 		return m.render().then(function(rendered) {
 			return E([], [ actions.bar(), rendered ]);

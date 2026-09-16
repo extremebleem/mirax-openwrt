@@ -125,14 +125,17 @@ mirax_dns_apply() {
 		echo "server=$listen#53"
 	} > "$DNSMASQ_CONF"
 
-	/etc/init.d/dnsmasq reload >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1
+	# A reload only makes dnsmasq re-read hosts files; options dropped into
+	# conf-dir need a restart, and the reload exits 0 so a fallback never
+	# fires. This silently left the config inactive.
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
 	mirax_log "dnsmasq now forwards to $listen#53"
 }
 
 mirax_dns_clear() {
 	[ -f "$DNSMASQ_CONF" ] || return 0
 	rm -f "$DNSMASQ_CONF"
-	/etc/init.d/dnsmasq reload >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
 	mirax_log "dnsmasq restored to its own upstreams"
 }
 

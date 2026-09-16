@@ -156,6 +156,77 @@ try 'jsonfilter -i /etc/mirax/xray.json -e "@.dns.servers[0]" | grep -qx "https:
 try 'XRAY_LOCATION_ASSET=/etc/mirax/assets xray run -test -c /etc/mirax/xray.json' "xray still accepts the config"
 run 'uci set mirax.main.dns_upstream="https://dns.google/dns-query"; uci commit mirax; mirax generate' >/dev/null 2>&1
 
+say "routing profiles"
+try 'mirax profile add alice Алиса >/dev/null 2>&1 && mirax profile add bob Боб >/dev/null 2>&1; mirax profiles | grep -q alice' \
+	"profiles can be created"
+run 'mirax profiles | sed "s/^/  /"'
+try '! mirax profile add "BAD_ID" 2>/dev/null' "an id that is not a valid host name is refused"
+run 'uci add_list mirax.alice.domain="alice-only.example"
+     uci add_list mirax.bob.domain="bob-only.example"
+     uci add_list mirax.bob.domain="#parked.example"
+     uci commit mirax; mirax generate' >/dev/null 2>&1
+try 'jsonfilter -i /etc/mirax/xray.json -e "@.routing.rules[*].domain[*]" | grep -qx "domain:alice-only.example"' \
+	"one profile's domains reach the config"
+try 'jsonfilter -i /etc/mirax/xray.json -e "@.routing.rules[*].domain[*]" | grep -qx "domain:bob-only.example"' \
+	"so do the other's"
+try '! jsonfilter -i /etc/mirax/xray.json -e "@.routing.rules[*].domain[*]" | grep -q parked' \
+	"commented entries stay parked here too"
+run 'uci set mirax.bob.enabled=0; uci commit mirax; mirax generate' >/dev/null 2>&1
+try '! jsonfilter -i /etc/mirax/xray.json -e "@.routing.rules[*].domain[*]" | grep -q "bob-only"' \
+	"a disabled profile contributes nothing"
+run 'uci set mirax.bob.enabled=1; uci commit mirax' >/dev/null 2>&1
+
+say "the local-domain portal"
+# Two halves, because this container has no procd or ubus: the uhttpd
+# section we write is checked as configuration, and the pages are checked
+# against a uhttpd started by hand with those very options.
+run 'uci set mirax.main.portal_ip=127.0.0.1
+     uci set mirax.main.portal_port=18080
+     uci commit mirax
+     mirax portal start' >/dev/null 2>&1
+
+try 'uci -q get uhttpd.mirax_portal | grep -q uhttpd' "a uhttpd section is written for the portal"
+try 'uci -q get uhttpd.mirax_portal.listen_http | grep -q "127.0.0.1:18080"' "it listens where configured"
+try 'uci -q get uhttpd.mirax_portal.interpreter | grep -q "\.uc=/usr/bin/ucode"' "with the ucode interpreter mapped"
+try 'uci -q get uhttpd.mirax_portal.index_page | grep -q index.uc' "and index.uc as the index page"
+printf '  \033[33mskip\033[0m %s\n' "starting it as a service (no procd in this container)"
+
+run '
+  for p in $(ps w | grep "[u]httpd -h /usr/share/mirax/portal" | awk "{print \$1}"); do kill -9 $p 2>/dev/null; done
+  sleep 1
+  uhttpd -h /usr/share/mirax/portal -I index.uc -i .uc=/usr/bin/ucode -p 127.0.0.1:18080 >/dev/null 2>&1 &
+  sleep 1
+  : > /tmp/portal-results
+
+  body=$(curl -s -m 10 -H "Host: alice.mirax.cfg" http://127.0.0.1:18080/)
+  echo "$body" | grep -q "Домены через VPN"  && echo "renders=ok"     >> /tmp/portal-results
+  echo "$body" | grep -q "alice-only.example"  && echo "own-entries=ok" >> /tmp/portal-results
+  echo "$body" | grep -q "bob-only.example" || echo "isolated=ok"    >> /tmp/portal-results
+
+  code=$(curl -s -m 10 -o /dev/null -w "%{http_code}" -H "Host: nobody.mirax.cfg" http://127.0.0.1:18080/)
+  [ "$code" = "404" ] && echo "unknown-404=ok" >> /tmp/portal-results
+
+  code=$(curl -s -m 15 -o /dev/null -w "%{http_code}" -H "Host: alice.mirax.cfg" \
+         --data-urlencode "domain=added-by-portal.example" --data "subnet=" \
+         http://127.0.0.1:18080/)
+  case "$code" in 30*) echo "post-redirect=ok" >> /tmp/portal-results ;; esac
+
+  uci -q get mirax.alice.domain | grep -q added-by-portal.example && echo "persisted=ok" >> /tmp/portal-results
+
+  for p in $(ps w | grep "[u]httpd -h /usr/share/mirax/portal" | awk "{print \$1}"); do kill -9 $p 2>/dev/null; done
+' >/dev/null 2>&1
+
+try 'grep -q "^renders=ok$" /tmp/portal-results'       "a profile page renders for its own host"
+try 'grep -q "^own-entries=ok$" /tmp/portal-results'   "it shows that profile's entries"
+try 'grep -q "^isolated=ok$" /tmp/portal-results'      "and not the other profile's"
+try 'grep -q "^unknown-404=ok$" /tmp/portal-results'   "an unknown profile gets a 404"
+try 'grep -q "^post-redirect=ok$" /tmp/portal-results' "saving from the portal redirects"
+try 'grep -q "^persisted=ok$" /tmp/portal-results'     "and the entry actually lands in UCI"
+
+run 'mirax portal stop' >/dev/null 2>&1
+try '! uci -q get uhttpd.mirax_portal | grep -q uhttpd' "stopping removes the uhttpd section again"
+run 'uci -q delete mirax.alice; uci -q delete mirax.bob; uci commit mirax' >/dev/null 2>&1
+
 say "nodes"
 try 'mirax nodes' "mirax nodes"
 run 'mirax nodes | sed "s/^/  /"'

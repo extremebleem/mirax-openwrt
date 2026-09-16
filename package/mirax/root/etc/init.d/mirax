@@ -14,8 +14,12 @@ boot() {
 }
 
 start() {
+	# The config portal is useful even with the VPN off - that is where
+	# people fix the list that broke it.
+	/usr/bin/mirax portal start
+
 	[ "$(uci -q get mirax.main.enabled)" = "1" ] || {
-		echo "mirax is disabled"
+		echo "mirax is disabled (the portal is up)"
 		return 0
 	}
 	/usr/bin/mirax start
@@ -23,6 +27,7 @@ start() {
 
 stop() {
 	/usr/bin/mirax stop
+	/usr/bin/mirax portal stop
 }
 
 reload() {

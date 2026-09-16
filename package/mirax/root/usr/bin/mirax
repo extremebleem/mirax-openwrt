@@ -5,6 +5,8 @@
 . /usr/lib/mirax/subs.sh
 . /usr/lib/mirax/subscription.sh
 . /usr/lib/mirax/network.sh
+. /usr/lib/mirax/profiles.sh
+. /usr/lib/mirax/portal.sh
 . /usr/lib/mirax/rulesets.sh
 . /usr/lib/mirax/probe.sh
 
@@ -30,6 +32,10 @@ Usage: mirax <command> [args]
   sub add <n> <url> add a subscription
   sub use <id>      make a subscription active
   sub del <id>      remove a subscription
+  profiles          list routing profiles and their local addresses
+  profile add <id> [name]   create a profile
+  profile del <id>  remove a profile
+  portal start|stop|status  the local-domain config pages
   rulesets          refresh geosite.dat
   lists             show the cached lists
   log               tail the Xray log
@@ -161,6 +167,7 @@ cmd_sub() {
 }
 
 cmd_start() {
+	mirax_portal_up || true
 	mirax_enabled || mirax_die "mirax is disabled (uci set mirax.main.enabled=1)"
 	[ -s "$MIRAX_NODES" ] || mirax_fetch_subscription
 	mirax_rulesets_sync || true
@@ -186,6 +193,7 @@ cmd_status() {
 		|| echo 'not fetched')"
 	printf 'geosite:      %s\n' "$([ -s "$(mirax_geosite_path)" ] \
 		&& echo "$(wc -c < "$(mirax_geosite_path)") bytes" || echo 'missing')"
+	mirax_portal_status
 }
 
 cmd_nodes() {
@@ -217,6 +225,25 @@ cmd_switch() {
 	xray_restart || { cmd_rollback; return 1; }
 
 	mirax_log "switched to $node"
+}
+
+cmd_profile() {
+	local action="$1"; shift 2>/dev/null
+
+	case "$action" in
+		add) mirax_profile_add "$1" "${2:-}" && cmd_apply ;;
+		del) mirax_profile_del "$1" && cmd_apply ;;
+		*)   mirax_die "usage: mirax profile add|del <id> [name]" ;;
+	esac
+}
+
+cmd_portal() {
+	case "${1:-status}" in
+		start)  mirax_portal_up ;;
+		stop)   mirax_portal_down ;;
+		status) mirax_portal_status ;;
+		*)      mirax_die "usage: mirax portal start|stop|status" ;;
+	esac
 }
 
 cmd_ping() {
@@ -251,6 +278,9 @@ case "$1" in
 	ping-all) mirax_ping_all ;;
 	pings)    mirax_ping_cache_read ;;
 	subs)     mirax_subs_list ;;
+	profiles) mirax_profiles_list ;;
+	profile)  shift; cmd_profile "$@" ;;
+	portal)   shift; cmd_portal "$@" ;;
 	sub)      shift; cmd_sub "$@" ;;
 	rulesets) cmd_rulesets ;;
 	lists)    mirax_rulesets_list ;;

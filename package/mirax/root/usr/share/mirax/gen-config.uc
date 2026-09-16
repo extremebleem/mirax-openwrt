@@ -101,6 +101,45 @@ function parse_uri(line) {
 	};
 }
 
+// Routing entries contributed by the per-person profiles. Each profile is
+// edited separately - from LuCI or from its own page on the local domain -
+// so that two people can manage their own domains without stepping on each
+// other's list.
+function profile_entries(option) {
+	let out = [];
+
+	uci.foreach('mirax', 'profile', function(s) {
+		if (s.enabled == '0')
+			return;
+
+		let v = s[option];
+		if (v == null || v == '')
+			return;
+
+		for (let item in (type(v) == 'array') ? v : [ v ]) {
+			item = trim('' + item);
+			if (item == '' || substr(item, 0, 1) == '#')
+				continue;
+			push(out, item);
+		}
+	});
+
+	return out;
+}
+
+// Shared list plus every profile's, de-duplicated.
+function merged(section, option) {
+	let seen = {}, out = [];
+
+	for (let item in list(section, option))
+		if (!seen[item]) { seen[item] = true; push(out, item); }
+
+	for (let item in profile_entries(option))
+		if (!seen[item]) { seen[item] = true; push(out, item); }
+
+	return out;
+}
+
 function read_nodes() {
 	let raw = readfile(NODES_FILE);
 	if (!raw)
@@ -224,7 +263,7 @@ if (readfile(GEOSITE)) {
 }
 
 let domains = [];
-for (let d in list('routing', 'domain'))
+for (let d in merged('routing', 'domain'))
 	push(domains, 'domain:' + d);
 
 let rules = [];
@@ -242,7 +281,7 @@ if (length(geosites))
 if (length(domains))
 	push(rules, { type: 'field', domain: domains, outboundTag: TAG_PROXY });
 
-let subnets = list('routing', 'subnet');
+let subnets = merged('routing', 'subnet');
 if (length(subnets))
 	push(rules, { type: 'field', ip: subnets, outboundTag: TAG_PROXY });
 
