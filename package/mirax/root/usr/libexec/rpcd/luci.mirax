@@ -209,10 +209,10 @@ const handlers = {
 		return { success: r.code == 0, delay: m ? +m[1] : null, output: r.output };
 	},
 
-	// LuCI stages form edits into the shared /tmp/.uci and its own
-	// Save & Apply is what commits them. A page that does its own applying
-	// has to commit them too, or the edits sit there as pending changes and
-	// nothing reaches the engine.
+	// LuCI stages form edits into /tmp/.uci; its own Save & Apply is what
+	// commits them. Committing here, together with the rebuild, makes the
+	// page deterministic: procd's reload trigger does not register for a
+	// service with no instances, so nothing else is guaranteed to notice.
 	save_apply: function() {
 		let c = sh('uci commit mirax');
 		if (c.code != 0)

@@ -1,6 +1,12 @@
 #!/bin/sh /etc/rc.common
 
-# After the network and firewall are up.
+# procd for start/stop and boot ordering. Note that a reload trigger on the
+# mirax package is deliberately absent: procd only registers triggers for a
+# service that owns at least one instance, and this one supervises nothing -
+# it drives xray itself. Declaring a trigger here would look like the config
+# reloads itself when it does not, so the UI commits and rebuilds explicitly
+# instead.
+USE_PROCD=1
 START=96
 STOP=10
 
@@ -8,13 +14,8 @@ extra_command 'apply'  'Rebuild the config and reapply everything'
 extra_command 'update' 'Fetch the subscription, then apply'
 extra_command 'status' 'Show current state'
 
-boot() {
-	# Give the WAN a moment: the first run wants to reach the provider.
-	( sleep 15; /usr/bin/mirax start >/dev/null 2>&1 ) &
-}
-
-start() {
-	# The config portal is useful even with the VPN off - that is where
+start_service() {
+	# The config pages are useful even with the VPN off - that is where
 	# people fix the list that broke it.
 	/usr/bin/mirax portal start
 
@@ -22,15 +23,16 @@ start() {
 		echo "mirax is disabled (the portal is up)"
 		return 0
 	}
+
 	/usr/bin/mirax start
 }
 
-stop() {
+stop_service() {
 	/usr/bin/mirax stop
 	/usr/bin/mirax portal stop
 }
 
-reload() {
+reload_service() {
 	/usr/bin/mirax apply
 }
 

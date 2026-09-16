@@ -113,16 +113,27 @@ return view.extend({
 		});
 	},
 
-	// handleSave only stages the edits; the base implementation commits them
-	// through ui.changes.apply. This does the committing on the router and
-	// rebuilds the engine in the same step, so the two cannot get out of
-	// order, then reloads so the page stops showing pending changes.
+	// handleSave only stages the edits - committing them is what the base
+	// handleSaveApply does, and this page replaces it. Commit and rebuild
+	// happen together on the router so they cannot get out of order; if that
+	// fails, say why and fall back to LuCI's own apply rather than leaving
+	// the edit staged in silence.
 	handleSaveApply: function(ev, mode) {
 		return this.handleSave(ev).then(function() {
-			return actions.task(_('Применение'), call.saveApply);
+			return call.saveApply();
 		}).then(function(res) {
-			if (res && res.success)
-				window.setTimeout(function() { window.location.reload(); }, 600);
-		}).catch(function() {});
+			if (!res || res.success !== true)
+				throw new Error((res && res.output) || 'save_apply gave no answer');
+
+			ui.addNotification(null, E('p', _('Применено')), 'info');
+			window.setTimeout(function() { window.location.reload(); }, 800);
+		}).catch(function(err) {
+			ui.addNotification(null, [
+				E('p', _('Mirax не смог применить: ') + (err.message || err)),
+				E('p', _('Фиксирую изменения штатным способом LuCI.'))
+			], 'warning');
+			return ui.changes.apply(mode == '0');
+		});
 	}
+
 });
