@@ -8,7 +8,7 @@
 # The job runs on GitLab's shared runners, so it reaches GitHub from GitLab's
 # network rather than yours: that is the whole point of having the mirror.
 #
-# Install as .gitlab-ci.yml in https://gitlab.com/<account>/openwrt-xray
+# Install as .gitlab-ci.yml in the project that serves as the mirror.
 # and add a pipeline schedule (Build -> Pipeline schedules), daily is plenty.
 
 stages:
