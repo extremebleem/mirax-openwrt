@@ -69,6 +69,9 @@ return view.extend({
 		stats.push([ _('Свободно на роутере'), st.memory_free + ' МБ' ]);
 		stats.push([ _('Списки сайтов'), st.geosite.size
 			? _('обновлены ') + when(st.geosite.time) : _('ещё не загружены') ]);
+		if (st.zapret)
+			stats.push([ _('Zapret'), E('a', { 'href': L.url('admin/services/mirax/zapret') },
+				!st.zapret.enabled ? _('выключен') : st.zapret.running ? _('работает, ') + st.zapret.version : _('не работает')) ]);
 		if (st.restarts.count)
 			stats.push([ _('Сбои с момента загрузки'),
 				st.restarts.count + _(', последний ') + when(st.restarts.last) ]);

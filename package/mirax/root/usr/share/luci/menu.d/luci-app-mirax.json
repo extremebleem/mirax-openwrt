@@ -15,6 +15,11 @@
 		"order": 20,
 		"action": { "type": "view", "path": "mirax/routing" }
 	},
+	"admin/services/mirax/zapret": {
+		"title": "Zapret",
+		"order": 25,
+		"action": { "type": "view", "path": "mirax/zapret" }
+	},
 	"admin/services/mirax/settings": {
 		"title": "Настройки",
 		"order": 30,

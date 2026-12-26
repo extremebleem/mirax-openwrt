@@ -31,7 +31,22 @@ sync-packages:
     - |
       set -eu
 
-      TAG="${XRAY_TAG:-$(curl -fsSL "https://api.github.com/repos/$UPSTREAM/releases/latest" | jq -r .tag_name)}"
+      # Not simply releases/latest: when a part of the upstream build fails,
+      # the release still comes out, but without our .ipk files. Take the
+      # newest one that has them.
+      TAG="${XRAY_TAG:-}"
+      if [ -z "$TAG" ]; then
+        curl -fsSL "https://api.github.com/repos/$UPSTREAM/releases?per_page=20" -o releases.json
+        LATEST="$(jq -r '[.[] | select(.draft or .prerelease | not)][0].tag_name // empty' releases.json)"
+        TAG="$(jq -r --arg pkg "$PKG_NAME" --arg archs "$ARCHS" '
+          [ .[] | select(.draft or .prerelease | not)
+            | (.tag_name | ltrimstr("v")) as $ver
+            | [ $archs | split(" ")[] | select(. != "") | "\($pkg)_\($ver)-1_\(.).ipk" ] as $wanted
+            | select(any(.assets[].name; . as $name | $wanted | index($name)))
+          ][0].tag_name // empty' releases.json)"
+        [ -n "$TAG" ] || { echo "none of the last releases has an .ipk for: $ARCHS" >&2; exit 1; }
+        [ "$TAG" = "$LATEST" ] || echo "WARNING: $LATEST came out without our .ipk files, using $TAG"
+      fi
       VER="${TAG#v}"
       echo "upstream release: $TAG"
 

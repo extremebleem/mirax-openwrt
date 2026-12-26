@@ -1,5 +1,5 @@
 #!/bin/sh
-# mirax - Xray-based VPN control for OpenWrt, alongside zapret2.
+# mirax - Xray-based VPN control for OpenWrt, with zapret2 for what stays direct.
 
 . /usr/lib/mirax/common.sh
 . /usr/lib/mirax/subs.sh
@@ -10,6 +10,7 @@
 . /usr/lib/mirax/profiles.sh
 . /usr/lib/mirax/portal.sh
 . /usr/lib/mirax/probe.sh
+. /usr/lib/mirax/zapret.sh
 
 usage() {
 	cat <<USAGE
@@ -40,6 +41,8 @@ Usage: mirax <command> [args]
   profile add <id> [name]   create a profile
   profile del <id>  remove a profile
   portal start|stop|status  the local-domain config pages
+  zapret            zapret2 for direct traffic: status|enable|disable|apply|
+                    update [version]|rollback|test|import|giveback
   rulesets          refresh geosite.dat
   lists             show the cached lists
   log               tail the Xray log
@@ -92,6 +95,16 @@ ensure_service() {
 
 # Make what is running match the configuration, whatever that says.
 cmd_apply() {
+	local rc
+	_cmd_apply
+	rc=$?
+	# The VPN is done; zapret has a lock of its own.
+	mirax_unlock
+	zapret_follow
+	return "$rc"
+}
+
+_cmd_apply() {
 	lock_or_die
 	mirax_portal_up || true
 
@@ -210,6 +223,10 @@ cmd_watch() {
 			fi
 			if mirax_wanted && mirax_xray_running && { mirax_rulesets_missing || mirax_rulesets_stale; }; then
 				/usr/bin/mirax rulesets </dev/null >/dev/null 2>&1 &
+			fi
+			( zapret_check_up )
+			if zapret_nightly_due; then
+				/usr/bin/mirax zapret nightly </dev/null >/dev/null 2>&1 &
 			fi
 		fi
 
@@ -335,6 +352,7 @@ cmd_status() {
 	printf 'geosite:      %s\n' "$([ -s "$(mirax_geosite_path)" ] \
 		&& echo "$(wc -c < "$(mirax_geosite_path)") bytes" || echo 'missing')"
 	mirax_portal_status
+	zapret_status
 }
 
 cmd_nodes() {
@@ -454,6 +472,7 @@ case "$1" in
 	profile)  shift; cmd_profile "$@" ;;
 	portal)   shift; cmd_portal "$@" ;;
 	sub)      shift; cmd_sub "$@" ;;
+	zapret)   shift; zapret_main "$@" ;;
 	rulesets) cmd_rulesets ;;
 	lists)    mirax_rulesets_list ;;
 	log)      cmd_log ;;

@@ -206,6 +206,16 @@ export function to_outbound(n, tag) {
 	};
 };
 
+// zapret must keep its hands off the tunnel itself: a connection to our own
+// server needs no disguise beyond what it has, and a mangled first packet can
+// only break it. This is the bit nfqws2 marks its own packets with, so both our
+// rules and those of a separately installed zapret2 pass it by.
+export function tunnel_mark(outbound, uci) {
+	if ((uci.get('mirax', 'zapret', 'skip_tunnel') ?? '1') != '0')
+		outbound.streamSettings.sockopt = { ...(outbound.streamSettings.sockopt ?? {}), mark: 0x40000000 };
+	return outbound;
+};
+
 // ---- hand-edited lists -------------------------------------------------------
 
 // UCI list or single value -> array of trimmed, uncommented entries.
@@ -224,6 +234,74 @@ export function active_entries(v) {
 	return out;
 };
 
+// "сайт.рф" -> "xn--80aswg.xn--p1ai": what is asked for on the wire (RFC 3492).
+function to_ascii(name) {
+	let out = [];
+	for (let label in split(name, '.')) {
+		if (!match(label, /[^ -~]/)) {
+			push(out, label);
+			continue;
+		}
+
+		let cp = [], ascii = '';
+		for (let i = 0; i < length(label); ) {
+			let b = ord(label, i), n = b < 128 ? 0 : b >= 240 ? 3 : b >= 224 ? 2 : b >= 192 ? 1 : -1;
+			if (n < 0 || i + n >= length(label))
+				return null;
+			let c = n == 0 ? b : b & (63 >> n);
+			for (let k = 1; k <= n; k++) {
+				let t = ord(label, i + k);
+				if ((t & 192) != 128)
+					return null;
+				c = c * 64 + (t & 63);
+			}
+			i += n + 1;
+			// Capitals of the Cyrillic alphabet; lc() only knows ASCII.
+			if (c >= 0x410 && c <= 0x42f) c += 32;
+			else if (c >= 0x400 && c <= 0x40f) c += 80;
+			push(cp, c);
+			if (c < 128)
+				ascii += chr(c);
+		}
+
+		let basic = length(ascii), done = basic, code = basic ? ascii + '-' : '';
+		let n = 128, delta = 0, bias = 72, first = true;
+		while (done < length(cp)) {
+			let m = min(...filter(cp, c => c >= n));
+			delta += (m - n) * (done + 1);
+			n = m;
+			for (let c in cp) {
+				if (c < n)
+					delta++;
+				if (c != n)
+					continue;
+				let q = delta;
+				for (let k = 36; ; k += 36) {
+					let t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias;
+					let digit = q < t ? q : t + (q - t) % (36 - t);
+					code += chr(digit < 26 ? digit + 97 : digit + 22);
+					if (q < t)
+						break;
+					q = int((q - t) / (36 - t));
+				}
+				delta = int(delta / (first ? 700 : 2));
+				first = false;
+				delta += int(delta / (done + 1));
+				let k = 0;
+				for (; delta > 455; k += 36)
+					delta = int(delta / 35);
+				bias = k + int(36 * delta / (delta + 38));
+				delta = 0;
+				done++;
+			}
+			delta++;
+			n++;
+		}
+		push(out, 'xn--' + code);
+	}
+	return join('.', out);
+}
+
 // People paste addresses from the browser bar. Accept what they mean -
 // "https://Example.com/page", "*.example.com" - and return the bare domain,
 // or null when there is no domain in it.
@@ -236,10 +314,8 @@ export function clean_domain(s) {
 	s = replace(s, /^(\*?\.)+/, '');
 	s = replace(s, /\.+$/, '');
 
-	// ucode's lc() leaves non-ASCII alone, which is what we want: an
-	// internationalised name has to be entered in its xn-- form.
-	s = lc(s);
-	if (length(s) > 253 || !match(s, /^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$/))
+	s = to_ascii(lc(s));
+	if (s == null || length(s) > 253 || !match(s, /^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$/))
 		return null;
 	// An address belongs in the subnet list.
 	if (match(s, /^[0-9.]+$/))
@@ -264,4 +340,108 @@ export function clean_subnet(s) {
 
 export function file_size(path) {
 	return stat(path)?.size ?? 0;
+};
+
+// ---- the ready-made lists ------------------------------------------------------
+
+// geosite.dat is a protobuf of { 1: list { 1: name, 2: domain { 1: type,
+// 2: value } } }: nothing but numbers and length-prefixed strings.
+function varint(s, at) {
+	let v = 0;
+	for (let k = 1; ; k *= 128) {
+		let b = ord(s, at++) ?? 0;
+		v += (b & 127) * k;
+		if (b < 128)
+			break;
+	}
+	return [ v, at ];
+}
+
+function fields(s, each) {
+	for (let at = 0; at < length(s); ) {
+		let head = varint(s, at), body = varint(s, head[1]);
+		let key = head[0], v = body[0];
+		at = body[1];
+		if ((key & 7) == 2) {
+			each(key >> 3, substr(s, at, v));
+			at += v;
+		}
+		else if ((key & 7) == 0) {
+			each(key >> 3, v);
+		}
+		else {
+			return;
+		}
+	}
+}
+
+// What is in the ready-made lists: { name: [ domain, ... ] }. A domain covers
+// its subdomains; with ^ in front it is that very name. With names_only the
+// arrays are left empty, which is a good deal quicker.
+export function geosite_lists(names_only) {
+	let out = {};
+	fields(readfile(GEOSITE_FILE) ?? '', function(n, list) {
+		if (n != 1 || type(list) != 'string')
+			return;
+		if (names_only) {
+			let len = varint(list, 1);
+			if (ord(list, 0) == 10)
+				out[lc(substr(list, len[1], len[0]))] = [];
+			return;
+		}
+		let name = '', domains = [];
+		fields(list, function(k, v) {
+			if (k == 1)
+				name = lc(v);
+			else if (k == 2) {
+				let kind = 0, value = '';
+				fields(v, (a, b) => { if (a == 1) kind = b; else if (a == 2) value = b; });
+				// Keywords and expressions cannot be shown as a site.
+				if (kind == 2 || kind == 3)
+					push(domains, (kind == 3 ? '^' : '') + value);
+			}
+		});
+		out[name] = domains;
+	});
+	return out;
+};
+
+// The name under which a list from our catalog is in the file, or null when it
+// is not there. The project that makes them writes "google-ai"; the catalog and
+// existing settings say "google_ai". Asking Xray for a list that does not exist
+// makes it refuse the whole config.
+export function geosite_code(name, lists) {
+	name = lc(name);
+	if (exists(lists, name))
+		return name;
+	name = replace(name, /_/g, '-');
+	return exists(lists, name) ? name : null;
+};
+
+// Is the domain in the set { domain: true }, itself or through a parent? Returns
+// the entry that covers it.
+export function covered_by(domain, set) {
+	if (set['^' + domain])
+		return domain;
+	for (let d = domain; ; ) {
+		if (set[d])
+			return d;
+		let dot = index(d, '.');
+		if (dot < 0)
+			return null;
+		d = substr(d, dot + 1);
+	}
+};
+
+export function in_subnet(ip, net) {
+	let a = split(ip, '.'), m = match(net, /^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)(\/([0-9]+))?$/);
+	if (!m || length(a) != 4)
+		return false;
+	let x = 0, y = 0;
+	for (let i = 0; i < 4; i++) {
+		x = x * 256 + +a[i];
+		y = y * 256 + +m[i + 1];
+	}
+	let size = 2 ** (32 - (m[6] != null ? +m[6] : 32));
+	return x - x % size == y - y % size;
 };

@@ -8,7 +8,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mirax
-PKG_VERSION:=0.2.0
+PKG_VERSION:=0.3.0
 PKG_RELEASE:=1
 
 PKG_MAINTAINER:=Mirax
@@ -26,6 +26,7 @@ define Package/mirax
   # binary with scripts/install-xray.sh instead.
   DEPENDS:=+curl +ucode +ucode-mod-fs +ucode-mod-uci \
            +jsonfilter +nftables +kmod-nft-tproxy +kmod-nf-socket \
+           +kmod-nft-queue +kmod-nfnetlink-queue \
            +luci-base +rpcd
   PKGARCH:=all
 endef
@@ -36,8 +37,8 @@ define Package/mirax/description
   nftables/policy-routing layer that steers LAN traffic into tproxy,
   and lets you switch nodes from LuCI.
 
-  Designed to sit next to zapret2: only listed destinations go through
-  the VPN, everything else stays direct where zapret2 keeps working.
+  Only listed destinations go through the VPN. What stays direct can be
+  helped past DPI by zapret2, which mirax downloads, runs and updates.
 endef
 
 define Package/mirax/conffiles
@@ -75,6 +76,8 @@ define Package/mirax/prerm
 # Stops the engine and gives LuCI its original listener back.
 /etc/init.d/mirax stop >/dev/null 2>&1
 /etc/init.d/mirax disable >/dev/null 2>&1
+/etc/init.d/mirax-zapret stop >/dev/null 2>&1
+/etc/init.d/mirax-zapret disable >/dev/null 2>&1
 exit 0
 endef
 

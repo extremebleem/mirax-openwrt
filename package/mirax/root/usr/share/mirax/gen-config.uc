@@ -11,7 +11,7 @@ import { cursor } from 'uci';
 import {
 	CATALOG_FILE, GEOSITE_FILE, NODES_FILE,
 	active_entries, clean_domain, clean_subnet, file_size,
-	find_node, to_outbound, usable_nodes
+	find_node, geosite_code, geosite_lists, to_outbound, tunnel_mark, usable_nodes
 } from 'mirax';
 
 const TAG_PROXY  = 'proxy';
@@ -84,12 +84,18 @@ for (let s in catalog.sets)
 
 let geosites = [];
 if (file_size(GEOSITE_FILE)) {
+	let there = geosite_lists(true);
 	for (let name in active_entries(uci.get('mirax', 'routing', 'community'))) {
 		if (!known[name]) {
 			warn('mirax: unknown list "' + name + '", skipped\n');
 			continue;
 		}
-		push(geosites, 'geosite:' + name);
+		let code = geosite_code(name, there);
+		if (code == null) {
+			warn('mirax: list "' + name + '" is not in geosite.dat, skipped\n');
+			continue;
+		}
+		push(geosites, 'geosite:' + code);
 	}
 } else {
 	warn('mirax: ' + GEOSITE_FILE + ' is missing, community lists are not applied\n');
@@ -167,7 +173,7 @@ if (opt('main', 'dns_hijack', '1') == '1')
 let outbounds = [
 	{ tag: TAG_DIRECT, protocol: 'freedom',
 	  streamSettings: { sockopt: { domainStrategy: 'UseIP' } } },
-	to_outbound(active, TAG_PROXY),
+	tunnel_mark(to_outbound(active, TAG_PROXY), uci),
 	{ tag: TAG_BLOCK, protocol: 'blackhole', settings: { response: { type: 'none' } } },
 	{ tag: TAG_DNS, protocol: 'dns' }
 ];

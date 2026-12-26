@@ -3,7 +3,7 @@
 		"description": "Grant access to Mirax VPN control",
 		"read": {
 			"ubus": {
-				"luci.mirax": [ "status", "nodes", "catalog", "job", "logs" ],
+				"luci.mirax": [ "status", "nodes", "catalog", "lists", "where", "job", "logs", "zapret", "zapret_files" ],
 				"luci": [ "getInitList", "setInitAction" ],
 				"service": [ "list" ],
 				"uci": [ "get", "state" ]
@@ -12,7 +12,7 @@
 		},
 		"write": {
 			"ubus": {
-				"luci.mirax": [ "run", "ping", "ping_all" ],
+				"luci.mirax": [ "run", "ping", "ping_all", "zapret_save" ],
 				"luci": [ "setInitAction" ],
 				"uci": [ "add", "apply", "changes", "commit", "delete", "order", "set" ]
 			},

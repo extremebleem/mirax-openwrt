@@ -16,10 +16,15 @@ var call = {
 	status:  rpc.declare({ object: 'luci.mirax', method: 'status' }),
 	nodes:   rpc.declare({ object: 'luci.mirax', method: 'nodes' }),
 	catalog: rpc.declare({ object: 'luci.mirax', method: 'catalog' }),
+	lists:   rpc.declare({ object: 'luci.mirax', method: 'lists' }),
+	where:   rpc.declare({ object: 'luci.mirax', method: 'where', params: [ 'site' ] }),
 	logs:    rpc.declare({ object: 'luci.mirax', method: 'logs' }),
 	job:     rpc.declare({ object: 'luci.mirax', method: 'job', expect: { job: {} } }),
 	run:     rpc.declare({ object: 'luci.mirax', method: 'run', params: [ 'action', 'args' ] }),
-	pingAll: rpc.declare({ object: 'luci.mirax', method: 'ping_all' })
+	pingAll: rpc.declare({ object: 'luci.mirax', method: 'ping_all' }),
+	zapret:      rpc.declare({ object: 'luci.mirax', method: 'zapret' }),
+	zapretFiles: rpc.declare({ object: 'luci.mirax', method: 'zapret_files' }),
+	zapretSave:  rpc.declare({ object: 'luci.mirax', method: 'zapret_save', params: [ 'lists', 'strategies', 'options' ] })
 };
 
 // rpcd keeps form edits in the browser session; only a commit made in that
@@ -38,12 +43,31 @@ var LABELS = {
 	'switch':   [ _('Переключаю ноду'),     _('Нода переключена'),            _('Не удалось переключить ноду, осталась прежняя') ],
 	sub_import: [ _('Загружаю подписку'),   _('Подписка добавлена'),          _('Не удалось добавить подписку') ],
 	sub_use:    [ _('Переключаю подписку'), _('Подписка переключена'),        _('Не удалось переключить подписку') ],
-	sub_del:    [ _('Удаляю подписку'),     _('Подписка удалена'),            _('Не удалось удалить подписку') ]
+	sub_del:    [ _('Удаляю подписку'),     _('Подписка удалена'),            _('Не удалось удалить подписку') ],
+	zapret_enable:   [ _('Включаю Zapret'),        _('Zapret включён'),              _('Не удалось включить Zapret') ],
+	zapret_disable:  [ _('Выключаю Zapret'),       _('Zapret выключен'),             _('Не удалось выключить Zapret') ],
+	zapret_save:     [ _('Проверяю и применяю'),   _('Сохранено и работает'),        _('Не сохранено, Zapret работает как раньше') ],
+	zapret_update:   [ _('Обновляю Zapret'),       _('Стоит последняя версия'),      _('Не удалось обновить Zapret, осталась прежняя версия') ],
+	zapret_rollback: [ _('Возвращаю прежнюю версию'), _('Прежняя версия возвращена'), _('Не удалось вернуть прежнюю версию') ],
+	zapret_test:     [ _('Проверяю сайты'),        _('Проверка закончена'),          _('Не удалось проверить сайты') ],
+	zapret_import:   [ _('Переношу настройки zapret2'), _('Zapret теперь работает внутри Mirax'), _('Перенести не удалось, отдельный zapret2 работает как раньше') ],
+	zapret_giveback: [ _('Возвращаю отдельный zapret2'), _('Отдельный zapret2 снова работает'), _('Не удалось вернуть отдельный zapret2') ]
 };
 
 // What the usual failures mean and what to do about them. The log lines stay
 // underneath for the unusual ones.
 var REASONS = [
+	[ /only (\d+) site\(s\) answer/,         _('После замены открылось меньше сайтов, поэтому роутер вернул всё как было.') ],
+	[ /does not take these strategies/,       _('Новая версия не принимает ваши стратегии, осталась прежняя.') ],
+	[ /nfqws2 does not accept ([^:]+)/,       _('В стратегии %s ошибка, подробности ниже.') ],
+	[ /nft does not accept the rules/,        _('Ошибка в строке @match одной из стратегий, подробности ниже.') ],
+	[ /zapret: (?:ERROR: )?.*there is no list "([^"]+)"/, _('Стратегия ссылается на список «%s», которого нет.') ],
+	[ /cannot reach the release page|zapret: the download failed/, _('Не удалось скачать Zapret ни напрямую, ни через VPN. Попробуйте позже.') ],
+	[ /release page makes no sense|download is damaged/, _('Вместо Zapret пришло что-то другое. Ничего не изменено, попробуйте позже.') ],
+	[ /a match only selects packets/,         _('Строка @match должна только выбирать трафик, без drop, accept и подобных слов.') ],
+	[ /MODE_FILTER=/,                         _('В отдельном zapret2 сайты выбираются способом, который перенести нельзя. Он работает как раньше.') ],
+	[ /no space left/,                        _('На роутере не хватает места, ничего не изменено.') ],
+	[ /needs \d+KB, only/,                    _('На роутере не хватает места.') ],
 	[ /provider refused: (.*) \(previous list kept\)/, _('Провайдер отказал: %s. Прежний список нод сохранён.') ],
 	[ /subscription download failed/,         _('Сервер подписки не ответил. Проверьте ссылку и попробуйте ещё раз.') ],
 	[ /empty response|neither a URI list/,    _('По этой ссылке нет подписки. Проверьте, что она скопирована целиком.') ],
@@ -199,7 +223,7 @@ function powerButton(st, after) {
 
 function wrap(children) {
 	return E('div', { 'class': 'mirax' }, [
-		E('link', { 'rel': 'stylesheet', 'href': L.resource('mirax/style.css') + '?v=0.2.0' })
+		E('link', { 'rel': 'stylesheet', 'href': L.resource('mirax/style.css') + '?v=0.3.0' })
 	].concat(children));
 }
 
@@ -244,6 +268,19 @@ function bar() {
 	return head;
 }
 
+// The bare name in what people type or paste, the way the router reads it
+// (clean_domain in mirax.uc), or null when there is none.
+function domain(s) {
+	s = s.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/[\/?#].*$/, '').replace(/^[^@]*@/, '')
+		.replace(/:\d+$/, '').replace(/^(\*?\.)+/, '').replace(/\.+$/, '').toLowerCase();
+	// The browser knows how to write names like "сайт.рф" for the wire.
+	if (/[^ -~]/.test(s)) {
+		try { s = new URL('http://' + s).hostname; } catch (e) { return null; }
+	}
+	return (!s || /^[\d.]+$/.test(s) ||
+		!/^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$/.test(s)) ? null : s;
+}
+
 // For the form pages: stage, commit in this session, rebuild, report.
 function saveApply(page, ev) {
 	return page.handleSave(ev).then(function() {
@@ -259,6 +296,7 @@ function saveApply(page, ev) {
 
 return baseclass.extend({
 	call:        call,
+	domain:      domain,
 	run:         run,
 	bar:         bar,
 	wrap:        wrap,

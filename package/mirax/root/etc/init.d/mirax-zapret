@@ -1,0 +1,49 @@
+#!/bin/sh /etc/rc.common
+
+# One procd instance of nfqws2 per strategy. Apart from the mirax service: what
+# happens to the VPN is no reason to touch these, and the other way round.
+USE_PROCD=1
+START=97
+STOP=9
+
+start_service() {
+	. /usr/lib/mirax/zapret.sh
+
+	zapret_enabled || return 0
+	rm -f "$ZAPRET_STOPPED"
+
+	# After a boot there is nothing in RAM yet. When mirax calls, it is there.
+	# It does not wait long for zapret's lock: whoever holds that starts this
+	# service at the end anyway, and is waiting for us to let go of procd's.
+	[ -s "$ZAPRET_RUN/table.nft" ] || /usr/bin/mirax zapret build || return 1
+
+	local f arg engine
+	engine="$(cat "$ZAPRET_RUN/engine")"
+	nft -f "$ZAPRET_RUN/table.nft" || return 1
+	# The WAN may have changed since that file was written.
+	zapret_net
+
+	for f in "$ZAPRET_RUN"/args/*; do
+		procd_open_instance "${f##*/}"
+		procd_set_param command "$engine/nfqws2"
+		while IFS= read -r arg; do
+			procd_append_param command "$arg"
+		done < "$f"
+		procd_set_param stderr 1
+		procd_set_param respawn 60 5 0
+		procd_close_instance
+	done
+}
+
+stop_service() {
+	# The watchdog must not take this for an accident.
+	mkdir -p /var/run/mirax
+	touch /var/run/mirax/zapret.stopped
+	nft delete table inet mirax_zapret 2>/dev/null
+	return 0
+}
+
+reload_service() {
+	# On its own, without procd's lock: applying ends in starting this service.
+	/usr/bin/mirax zapret apply </dev/null >/dev/null 2>&1 1000>&- &
+}

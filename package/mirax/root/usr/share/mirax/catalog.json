@@ -1,11 +1,11 @@
 {
   "base_url": "https://github.com/itdoginfo/allow-domains/releases/latest/download",
   "sets": [
-    { "name": "russia_inside",  "label": "Russia inside (RU-ресурсы)" },
-    { "name": "russia_outside", "label": "Russia outside (заблокированные в RU)" },
-    { "name": "geoblock",       "label": "Geoblock (блокируют российские IP)" },
-    { "name": "block",          "label": "Block (реестр РКН)" },
-    { "name": "hodca",          "label": "HoDCA (сборный список)" },
+    { "name": "russia_inside",  "label": "Всё для России сразу (Russia inside)" },
+    { "name": "russia_outside", "label": "Российские сайты из-за границы (Russia outside)" },
+    { "name": "geoblock",       "label": "Не пускают из РФ (Geoblock)" },
+    { "name": "block",          "label": "Заблокированы в РФ (Block)" },
+    { "name": "hodca",          "label": "Сайты на Hetzner, OVH, Cloudflare, AWS (HoDCA)" },
     { "name": "telegram",       "label": "Telegram" },
     { "name": "discord",        "label": "Discord" },
     { "name": "meta",           "label": "Meta (Instagram, Facebook, WhatsApp)" },
@@ -25,6 +25,6 @@
     { "name": "digitalocean",   "label": "DigitalOcean" },
     { "name": "hetzner",        "label": "Hetzner" },
     { "name": "ovh",            "label": "OVH" },
-    { "name": "ukraine_inside", "label": "Ukraine inside" }
+    { "name": "ukraine_inside", "label": "Заблокировано в Украине" }
   ]
 }

@@ -28,7 +28,8 @@ cat > /tmp/srv.json <<'X'
   "outbounds": [ { "protocol": "freedom",
     "settings": { "redirect": "10.99.0.101:80", "finalRules": [ { "action": "allow" } ] } } ] }
 X
-printf 'address=/#/10.99.0.101\n' > /tmp/dns.conf
+# local=: no address of the other family is an empty answer, not a refusal.
+printf 'address=/#/10.99.0.101\nlocal=/#/\n' > /tmp/dns.conf
 : > /tmp/access.log
 xray run -c /tmp/srv.json >/tmp/srv.log 2>&1 </dev/null &
 uhttpd -f -h /tmp/web -p 0.0.0.0:80 >/dev/null 2>&1 </dev/null &

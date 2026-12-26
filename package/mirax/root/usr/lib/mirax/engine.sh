@@ -109,7 +109,7 @@ _engine_sum() {
 # Build and check a config for slot $1. Leaves it in $TMP_CONFIG and its
 # fingerprint in $BUILD_SUM; nothing that is running is touched.
 engine_build() {
-	local slot="$1" port active out
+	local slot="$1" port active out='' line
 
 	[ -s "$MIRAX_NODES" ] || { mirax_err "no cached subscription - run 'mirax update' first"; return 1; }
 	[ -x "$XRAY_BIN" ] || { mirax_err "$XRAY_BIN is missing - install the Xray binary first"; return 1; }
@@ -118,8 +118,11 @@ engine_build() {
 	mirax_xray_env
 	port="$(mirax_slot_port "$slot")"
 
-	active="$(umask 077; "$MIRAX_GEN" "$TMP_CONFIG" "$port")" \
-		|| { mirax_err "config generation failed"; return 1; }
+	active="$(umask 077; "$MIRAX_GEN" "$TMP_CONFIG" "$port" 2>"$TMP_CONFIG.warn")" || out=failed
+	# What was skipped and why; the watchdog has nobody to print it for.
+	while IFS= read -r line; do mirax_log "${line#mirax: }"; done < "$TMP_CONFIG.warn"
+	rm -f "$TMP_CONFIG.warn"
+	[ -z "$out" ] || { mirax_err "config generation failed"; return 1; }
 
 	out="$("$XRAY_BIN" run -test -c "$TMP_CONFIG" 2>&1)" || {
 		mirax_err "xray rejected the generated config: $(printf '%s' "$out" | tail -1 | cut -c1-300)"

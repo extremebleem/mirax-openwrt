@@ -1,0 +1,5 @@
+#!/bin/sh
+# zapret works on what leaves through the WAN, so it has to know which that is.
+case "$ACTION" in ifup|ifdown) ;; *) exit 0 ;; esac
+nft list table inet mirax_zapret >/dev/null 2>&1 || exit 0
+/usr/bin/mirax zapret net >/dev/null 2>&1 </dev/null

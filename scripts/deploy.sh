@@ -47,7 +47,7 @@ install)
 
 		chmod +x /usr/bin/mirax /usr/lib/mirax/*.sh /usr/share/mirax/*.uc \
 		         /usr/libexec/rpcd/luci.mirax /etc/init.d/mirax \
-		         /etc/hotplug.d/iface/95-mirax
+		         /etc/init.d/mirax-zapret /etc/hotplug.d/iface/9*-mirax*
 
 		/etc/init.d/rpcd restart >/dev/null 2>&1
 		rm -f /tmp/luci-indexcache* 2>/dev/null
@@ -57,6 +57,8 @@ install)
 		# The watchdog is the service; without it nothing revives the engine.
 		# Starting it again also clears a manual \`mirax stop\`.
 		/etc/init.d/mirax restart >/dev/null 2>&1 || true
+		# Only once it was turned on: \`mirax zapret enable\` or \`import\`.
+		! /etc/init.d/mirax-zapret enabled || /usr/bin/mirax zapret apply >/dev/null 2>&1 || true
 		echo '    done'
 	"
 
@@ -72,11 +74,13 @@ remove)
 	$RSH '
 		/etc/init.d/mirax stop >/dev/null 2>&1 || true
 		/etc/init.d/mirax disable >/dev/null 2>&1 || true
-		rm -f  /usr/bin/mirax /etc/init.d/mirax \
-		       /etc/hotplug.d/iface/95-mirax /usr/share/ucode/mirax.uc /usr/libexec/rpcd/luci.mirax \
+		/etc/init.d/mirax-zapret stop >/dev/null 2>&1 || true
+		/etc/init.d/mirax-zapret disable >/dev/null 2>&1 || true
+		rm -f  /usr/bin/mirax /etc/init.d/mirax /etc/init.d/mirax-zapret \
+		       /etc/hotplug.d/iface/95-mirax /etc/hotplug.d/iface/96-mirax-zapret /usr/share/ucode/mirax.uc /usr/libexec/rpcd/luci.mirax \
 		       /usr/share/rpcd/acl.d/luci-app-mirax.json \
 		       /usr/share/luci/menu.d/luci-app-mirax.json
-		rm -rf /usr/lib/mirax /usr/share/mirax /www/luci-static/resources/view/mirax \
+		rm -rf /usr/lib/mirax /usr/lib/mirax-zapret /usr/share/mirax /www/luci-static/resources/view/mirax \
 		       /www/luci-static/resources/mirax
 		/etc/init.d/rpcd restart >/dev/null 2>&1
 		rm -f /tmp/luci-indexcache* 2>/dev/null

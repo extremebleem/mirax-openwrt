@@ -61,6 +61,28 @@
 .mirax [data-name=community] .cbi-checkbox { display: flex; gap: .4em; align-items: center; padding: .3em 0; break-inside: avoid; cursor: pointer }
 .mirax [data-name=community] br { display: none }
 
+/* zapret: lists and strategies */
+.mirax .mx-item { border-top: 1px solid var(--mx-line); padding: .6rem 0 }
+.mirax .mx-item:first-child { border-top: 0 }
+.mirax .mx-item > summary { margin: 0; color: inherit }
+.mirax .mx-sum { margin: 0 }
+.mirax .mx-sum h3 { display: inline }
+.mirax textarea.mx-edit { width: 100%; max-width: none; margin: .5rem 0; font: .8125rem/1.5 ui-monospace, Menlo, Consolas, monospace }
+.mirax .mx-check { display: flex; gap: .4em; align-items: center; padding: .3em 0; cursor: pointer }
+.mirax .mx-foot { margin-top: .8rem; padding-top: .8rem; border-top: 1px solid var(--mx-line) }
+.mirax .mx-save { position: sticky; bottom: .5rem; z-index: 5; background: var(--background-color-high, Canvas); border-color: var(--mx-accent) }
+
+/* what is in a list */
+.mirax button.mx-count { flex: none; margin: 0; padding: .05em .55em; min-height: 0; height: auto; font: inherit; font-size: .8125rem; line-height: 1.5; font-variant-numeric: tabular-nums; color: var(--mx-state, var(--mx-text-2)); background: transparent; border: 1px solid var(--mx-state, var(--mx-line)); border-radius: 99px; box-shadow: none; text-shadow: none; cursor: pointer }
+.mirax button.mx-count:hover { border-color: var(--mx-accent); color: var(--mx-accent) }
+.mirax .mx-domains { margin: .6rem 0 1rem; height: 45vh; overflow: auto; padding: .6rem .8rem; border-radius: 8px; background: var(--mx-soft); font: .8125rem/1.6 ui-monospace, Menlo, Consolas, monospace; overflow-wrap: anywhere }
+.mirax .mx-why { margin-left: .9em }
+.mirax .mx-answer > p { margin: .8rem 0 0 }
+.mirax .mx-note { margin: .4rem 0 0 }
+.mirax .mx-note summary { margin: 0; color: var(--mx-warn) }
+.mirax .mx-note ul, .mirax .mx-card ul:not(.mx-list) { margin: .4rem 0 .6rem 1.2rem; padding: 0 }
+.mirax .mx-note ul { max-height: 14rem; overflow: auto }
+
 /* log */
 .mirax .mx-log { margin: 0; padding: .7rem .8rem; height: 58vh; overflow: auto; border: 0; border-radius: 8px; background: var(--mx-soft); font: .8125rem/1.55 ui-monospace, Menlo, Consolas, monospace }
 .mirax .mx-log div { white-space: pre-wrap; overflow-wrap: anywhere }

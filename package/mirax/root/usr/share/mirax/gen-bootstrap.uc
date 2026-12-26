@@ -11,7 +11,7 @@
 
 import { writefile } from 'fs';
 import { cursor } from 'uci';
-import { usable_nodes, find_node, to_outbound } from 'mirax';
+import { usable_nodes, find_node, to_outbound, tunnel_mark } from 'mirax';
 
 let out_path   = ARGV[0];
 let socks_port = +(ARGV[1] || 1603);
@@ -21,6 +21,9 @@ if (!out_path) {
 	warn('usage: gen-bootstrap.uc <out-path> <socks-port> [node-tag | --all]\n');
 	exit(1);
 }
+
+let uci = cursor();
+uci.load('mirax');
 
 let nodes = usable_nodes();
 if (!length(nodes)) {
@@ -38,8 +41,6 @@ if (want != '--all') {
 			exit(1);
 		}
 	} else {
-		let uci = cursor();
-		uci.load('mirax');
 		node = find_node(nodes, uci.get('mirax', 'main', 'active_node')) ?? nodes[0];
 	}
 	nodes = [ node ];
@@ -50,7 +51,7 @@ for (let i = 0; i < length(nodes); i++) {
 	let user = 'n' + i;
 	push(accounts,  { user: user, pass: 'mirax' });
 	push(rules,     { type: 'field', user: [ user ], outboundTag: user });
-	push(outbounds, to_outbound(nodes[i], user));
+	push(outbounds, tunnel_mark(to_outbound(nodes[i], user), uci));
 }
 
 let config = {

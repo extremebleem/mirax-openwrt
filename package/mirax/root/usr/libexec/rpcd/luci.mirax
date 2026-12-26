@@ -7,9 +7,12 @@
 // and the browser after 20.
 'use strict';
 
-import { popen, readfile, stat, stdin } from 'fs';
+import { glob, lsdir, mkdir, popen, readfile, readlink, stat, stdin, writefile } from 'fs';
 import { cursor } from 'uci';
-import { CATALOG_FILE, GEOSITE_FILE, NODES_FILE, read_nodes, unsupported_reason } from 'mirax';
+import {
+	CATALOG_FILE, GEOSITE_FILE, NODES_FILE, active_entries, clean_domain, clean_subnet,
+	covered_by, geosite_code, geosite_lists, in_subnet, read_nodes, unsupported_reason
+} from 'mirax';
 
 const MIRAX     = '/usr/bin/mirax';
 const JOB_STATE = '/tmp/mirax/job';
@@ -127,6 +130,134 @@ function job() {
 	};
 }
 
+// ---- zapret ------------------------------------------------------------------
+
+const Z_DIR = '/etc/mirax/zapret';
+const Z_LIB = '/usr/lib/mirax-zapret';
+const Z_RUN = '/var/run/mirax-zapret';
+const Z_STAGE = '/tmp/mirax/zapret.stage';
+
+function zopt(name, fallback) {
+	return uci.get('mirax', 'zapret', name) || fallback;
+}
+
+function zapret_state() {
+	let procs = 0, kb = 0;
+	for (let path in glob('/proc/[0-9]*/cmdline'))
+		if (index(readfile(path) ?? '', Z_LIB + '/') == 0) {
+			procs++;
+			kb += proc_kb(split(path, '/')[2], 'VmRSS');
+		}
+	let want = length(lsdir(Z_RUN + '/args') ?? []);
+	let version = n => stat(Z_LIB + '/' + n + '/nfqws2') ? readlink(Z_LIB + '/' + n) : '';
+
+	return {
+		enabled:   zopt('enabled', '0') == '1',
+		running:   want > 0 && procs == want && sh('nft list table inet mirax_zapret >/dev/null').code == 0,
+		processes: procs,
+		memory:    int(kb / 1024),
+		version:   version('current'),
+		previous:  version('previous')
+	};
+}
+
+function text_files(dir, suffix) {
+	let out = {};
+	for (let path in sort(glob(Z_DIR + '/' + dir + '/*' + suffix))) {
+		let name = match(path, /([^\/]+)\.[a-z]+$/)[1];
+		out[name] = readfile(path) ?? '';
+	}
+	return out;
+}
+
+// ---- where does a site go? ---------------------------------------------------
+
+function as_set(entries, clean) {
+	let set = {};
+	for (let e in entries) {
+		let v = clean ? clean(e) : e;
+		if (v != null)
+			set[v] = true;
+	}
+	return set;
+}
+
+// Goes through the rules in the order Xray does: by name first, and only when
+// no name matches by address, exceptions before the rest.
+function where(site) {
+	let ip = clean_subnet(site), domain = ip ? null : clean_domain(site);
+	if ((!ip && !domain) || index(site, '/') >= 0 && ip)
+		return { error: 'Введите адрес сайта, например example.com' };
+
+	let hits = [], off = [];
+	let hit = (to, kind, name, entry) => push(hits, { to: to, kind: kind, name: name, entry: entry });
+	let people = [ { name: '', s: uci.get_all('mirax', 'routing') ?? {} } ];
+	uci.foreach('mirax', 'profile', s => { if (s.enabled != '0') push(people, { name: s.name || s['.name'], s: s }); });
+
+	if (domain) {
+		let lists = geosite_lists(), ticked = active_entries(people[0].s.community);
+		for (let set in read_json(CATALOG_FILE, { sets: [] }).sets) {
+			let e = covered_by(domain, as_set(lists[geosite_code(set.name, lists)] ?? []));
+			if (e == null)
+				continue;
+			if (set.name in ticked) hit('vpn', 'list', set.name, e);
+			else push(off, set.name);
+		}
+		for (let p in people) {
+			let e = covered_by(domain, as_set(active_entries(p.s.domain), clean_domain));
+			if (e != null)
+				hit('vpn', p.name == '' ? 'own' : 'profile', p.name, e);
+		}
+	}
+
+	let ips = ip ? [ ip ] : [];
+	if (domain)
+		for (let line in split(sh('nslookup -type=a ' + quote(domain) + ' 127.0.0.1').output, '\n')) {
+			let m = match(line, /^Address:[ \t]+([0-9.]+)$/);
+			if (m) push(ips, m[1]);
+		}
+
+	if (!length(hits)) {
+		for (let a in ips)
+			for (let net in active_entries(people[0].s.exclude_subnet))
+				if (!length(hits) && in_subnet(a, net))
+					hit('direct', 'exclude', '', net);
+		for (let p in people)
+			for (let net in active_entries(p.s.subnet))
+				if (!length(filter(hits, h => h.to == 'direct')) && length(filter(ips, a => in_subnet(a, net))))
+					hit('vpn', p.name == '' ? 'subnet' : 'profile', p.name, net);
+	}
+
+	// From the command lines that run: each part of a strategy has lists of
+	// what it is for and may have lists of what it is not for.
+	let zapret = null;
+	if (domain && zapret_state().running) {
+		let found = {};
+		let check = function(path) {
+			if (!exists(found, path))
+				found[path] = covered_by(domain, as_set(split(trim(readfile(path) ?? ''), '\n')));
+			return found[path];
+		};
+		for (let args in glob(Z_RUN + '/args/*'))
+			for (let part in split(readfile(args) ?? '', '\n--new\n')) {
+				let hit = null, not = false;
+				for (let arg in split(part, '\n')) {
+					let m = match(arg, /^--hostlist(-exclude)?=(.*\/([^\/]+)\.txt)$/);
+					let e = m ? check(m[2]) : null;
+					if (e != null && m[1]) not = true;
+					else if (e != null && (!hit || hit.list == 'vpn')) hit = { list: m[3], entry: e };
+				}
+				if (hit && !not && (!zapret || zapret.list == 'vpn'))
+					zapret = hit;
+			}
+	}
+
+	return {
+		site: domain ?? ip, ips: ips, hits: hits, off: off, zapret: zapret,
+		vpn_on: opt('enabled', '0') == '1' && !stat('/var/run/mirax/stopped')
+	};
+}
+
 // What the page may start, and how many arguments each takes.
 const ACTIONS = {
 	apply:      { argc: 0, cmd: 'apply' },
@@ -137,7 +268,16 @@ const ACTIONS = {
 	'switch':   { argc: 1, cmd: 'switch' },
 	sub_import: { argc: 2, cmd: 'sub import' },
 	sub_use:    { argc: 1, cmd: 'sub use' },
-	sub_del:    { argc: 1, cmd: 'sub del' }
+	sub_del:    { argc: 1, cmd: 'sub del' },
+
+	zapret_enable:   { argc: 0, cmd: 'zapret enable' },
+	zapret_disable:  { argc: 0, cmd: 'zapret disable' },
+	zapret_save:     { argc: 0, cmd: 'zapret save' },
+	zapret_update:   { argc: 0, cmd: 'zapret update' },
+	zapret_rollback: { argc: 0, cmd: 'zapret rollback' },
+	zapret_test:     { argc: 0, cmd: 'zapret test' },
+	zapret_import:   { argc: 0, cmd: 'zapret import' },
+	zapret_giveback: { argc: 0, cmd: 'zapret giveback' }
 };
 
 const handlers = {
@@ -159,8 +299,83 @@ const handlers = {
 			subs:        subscriptions(),
 			geosite:     { size: stat(GEOSITE_FILE)?.size ?? 0, time: stat(GEOSITE_FILE)?.mtime ?? 0 },
 			now:         time(),
+			zapret:      zapret_state(),
 			job:         job()
 		};
+	},
+
+	zapret: function() {
+		let wan = match(readfile(Z_RUN + '/table.nft') ?? '', /set wanif[^}]*elements = \{ ([^}]*) \}/);
+		let old = !!stat('/opt/zapret2/config') && !!stat('/etc/init.d/zapret2');
+		return {
+			...zapret_state(),
+			wan:         replace(wan?.[1] ?? '', /"/g, ''),
+			latest:      read_line('/tmp/mirax/zapret.latest'),
+			auto_update: zopt('auto_update', '0') == '1',
+			cover_vpn:   zopt('cover_vpn', '1') == '1',
+			check:       read_json('/tmp/mirax/zapret.check.json', null),
+			old:         { installed: old, active: old && sh('/etc/init.d/zapret2 enabled').code == 0 }
+		};
+	},
+
+	zapret_files: function() {
+		let titles = { sites: 'Мои сайты', youtube: 'YouTube', youtube_main: 'YouTube, сайт', youtube_video: 'YouTube, видео',
+		               discord: 'Discord', discord_media: 'Discord, медиа', ip_discord: 'Discord, адреса' };
+		let strategies = text_files('strategies', '.conf'), lists = text_files('lists', '.txt');
+		let all = join('\n', values(strategies));
+		let room = 700 * 1024 - length(all) * 1.2;
+		return {
+			// One's own sites on top, lists that nothing uses at the bottom.
+			lists: map(sort(keys(lists), function(a, b) {
+				let rank = n => (index(all, '{lists}/' + n + '.txt') < 0 ? 2 : n == 'sites' ? 0 : 1);
+				return rank(a) - rank(b) || (a < b ? -1 : 1);
+			}), n => ({
+				name: n, title: titles[n] ?? n,
+				// ubus carries a megabyte at most, and drops rpcd - with the
+				// whole of LuCI - when it is given more. Escaped, a line break
+				// takes two bytes.
+				text: (room -= length(lists[n]) * 1.2) > 0 ? lists[n] : null,
+				path: Z_DIR + '/lists/' + n + '.txt',
+				used: index(all, '{lists}/' + n + '.txt') >= 0,
+				kind: match(all, regexp('--ipset[a-z-]*=\\{lists\\}/' + n + '\\.txt')) ? 'net' : 'host'
+			})),
+			strategies: map(keys(strategies), n => ({
+				name: n, text: strategies[n],
+				title: match(strategies[n], /^#[ \t]*([^\n]+)/)?.[1] ?? n,
+				off: !!match(strategies[n], /(^|\n)[ \t]*@off/)
+			}))
+		};
+	},
+
+	// Only puts the texts where `mirax zapret save` picks them up; that is what
+	// tries them out and decides.
+	zapret_save: function(args) {
+		if (job()?.running)
+			return { success: false, output: 'Подождите, предыдущее действие ещё выполняется' };
+
+		sh('rm -rf ' + Z_STAGE);
+		mkdir('/tmp/mirax');
+		mkdir(Z_STAGE, 0700);
+		for (let kind in [ 'lists', 'strategies' ]) {
+			mkdir(Z_STAGE + '/' + kind, 0700);
+			for (let name, text in args[kind] ?? {}) {
+				if (!match(name, /^[A-Za-z0-9_-]+$/) || type(text) != 'string' || length(text) > 512 * 1024) {
+					sh('rm -rf ' + Z_STAGE);
+					return { success: false, output: 'неверные параметры' };
+				}
+				text = replace(text, /\r/g, '');
+				if (writefile(sprintf('%s/%s/%s.%s', Z_STAGE, kind, name, kind == 'lists' ? 'txt' : 'conf'), text) != length(text)) {
+					sh('rm -rf ' + Z_STAGE);
+					return { success: false, output: 'На роутере не хватает памяти, ничего не изменено' };
+				}
+			}
+		}
+		let options = '';
+		for (let name in [ 'auto_update', 'cover_vpn' ])
+			if (args.options?.[name] in [ '0', '1' ])
+				options += name + ' ' + args.options[name] + '\n';
+		writefile(Z_STAGE + '/options', options);
+		return { success: true };
 	},
 
 	nodes: function() {
@@ -186,6 +401,21 @@ const handlers = {
 
 	catalog: function() {
 		return read_json(CATALOG_FILE, { base_url: '', sets: [] });
+	},
+
+	// Everything the ready-made lists contain, under the names of the catalog.
+	lists: function() {
+		let all = geosite_lists(), out = {};
+		for (let set in read_json(CATALOG_FILE, { sets: [] }).sets)
+			out[set.name] = all[geosite_code(set.name, all)] ?? [];
+		// See zapret_files: more than a megabyte would take LuCI down.
+		if (length(sprintf('%J', out)) > 800 * 1024)
+			out = {};
+		return { time: stat(GEOSITE_FILE)?.mtime ?? 0, lists: out };
+	},
+
+	where: function(args) {
+		return where(trim('' + (args.site ?? '')));
 	},
 
 	job: function() {
@@ -240,8 +470,13 @@ const signatures = {
 	status:   {},
 	nodes:    {},
 	catalog:  {},
+	lists:    {},
+	where:    { site: 'str' },
 	job:      {},
 	run:      { action: 'str', args: [] },
+	zapret:   {},
+	zapret_files: {},
+	zapret_save:  { lists: {}, strategies: {}, options: {} },
 	ping_all: {},
 	ping:     { node: 'str' },
 	logs:     {}

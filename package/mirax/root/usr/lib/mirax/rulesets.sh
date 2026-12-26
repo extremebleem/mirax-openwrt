@@ -96,7 +96,7 @@ mirax_bootstrap_start() {
 
 	(
 		export GOMEMLIMIT=32MiB
-		exec "$XRAY_BIN" run -c "$BOOTSTRAP_CONFIG" </dev/null >/tmp/mirax/bootstrap.log 2>&1 8>&- 9>&-
+		exec "$XRAY_BIN" run -c "$BOOTSTRAP_CONFIG" </dev/null >/tmp/mirax/bootstrap.log 2>&1 6>&- 8>&- 9>&-
 	) &
 	pid=$!
 	echo "$pid" > "$BOOTSTRAP_PIDFILE"

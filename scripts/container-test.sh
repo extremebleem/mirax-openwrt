@@ -4,13 +4,16 @@
 # server for it to go through. Needs Docker, no provider and no internet.
 #
 #   ./scripts/container-test.sh          run everything, about three minutes
+#                                        zapret goes on four routers beside it
+#   ONLY=traffic|versions|safety|moving ./scripts/container-test.sh
+#                                        one of those four alone; ONLY=vpn: none
 #   KEEP=1 ./scripts/container-test.sh   leave the containers up afterwards
 #                                        (./scripts/ct 'mirax status')
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
 BASE=owrt-mirax:base
-R=mirax-test
+R=mirax-test${ONLY:+-$ONLY}
 WORK="$(mktemp -d)"
 fail=0
 
@@ -57,6 +60,17 @@ elif ! docker run --rm --entrypoint sh $BASE -c 'xray version | grep -q "Xray 2[
 		&& chmod +x "$WORK/xray" || { echo "no xray to test with; pass XRAY=/path/to/xray" >&2; exit 1; }
 fi
 
+# zapret2, a real release: the test makes its own release pages out of it.
+Z2=v1.0.9
+Z2FILE="${XDG_CACHE_HOME:-$HOME/.cache}/mirax-test/zapret2-$Z2-openwrt-embedded.tar.gz"
+Z2SUM=7a4e11eba9ba0927581db591b5055e56bbca8376f43e7bd2b6a9fa696b753be0
+[ -s "$Z2FILE" ] || {
+	echo "==> downloading zapret2"
+	mkdir -p "$(dirname "$Z2FILE")"
+	curl -fsSL -o "$Z2FILE" "https://github.com/bol-van/zapret2/releases/download/$Z2/${Z2FILE##*/}" || { rm -f "$Z2FILE"; echo "no zapret2 to test with" >&2; exit 1; }
+}
+case "$(sha256sum "$Z2FILE")" in $Z2SUM*) ;; *) echo "$Z2FILE is not what it should be" >&2; exit 1 ;; esac
+
 echo "==> starting the router, a LAN client and the outside world"
 docker rm -f $R $R-cli $R-wan >/dev/null 2>&1
 docker network create --internal $R-lan >/dev/null 2>&1
@@ -87,6 +101,7 @@ job() {
 page() { local h="$1"; shift; curl -s -m 8 -o /tmp/page -w '%{http_code}' -H "Host: $h.mirax.cfg" "$@" http://192.168.1.2/; }
 engine() { cat "/var/run/mirax-xray-$(cat /var/run/mirax/slot 2>/dev/null || echo a).pid"; }
 config() { echo "/etc/mirax/xray-$(cat /var/run/mirax/slot 2>/dev/null || echo a).json"; }
+watchdog() { ps w | awk '/\/usr\/bin\/mirax [w]atch/ { print $1 }'; }
 engines() { ps w | grep -c '[x]ray run -c /etc/mirax/'; }
 X
 docker cp -q "$WORK/lib.sh" $R:/tmp/lib.sh
@@ -94,25 +109,54 @@ docker cp -q scripts/test/router.sh $R:/tmp/router.sh
 docker cp -q scripts/test/wan.sh $R-wan:/tmp/wan.sh
 docker start $R >/dev/null
 docker exec $R-wan sh /tmp/wan.sh
-# A real, if small, geosite.dat (one list, one domain) and a fake one.
+# A real, if small, geosite.dat (two lists, a domain each) and a fake one.
 python3 -I - "$WORK/geosite.dat" <<'X'
 import sys
 f = lambda n, b: bytes([n << 3 | 2, len(b)]) + b
-open(sys.argv[1], "wb").write(f(1, f(1, b"TELEGRAM") + f(2, bytes([8, 2]) + f(2, b"listed.example"))))
+one = lambda name, site: f(1, f(1, name) + f(2, bytes([8, 2]) + f(2, site)))
+open(sys.argv[1], "wb").write(one(b"TELEGRAM", b"listed.example") + one(b"GOOGLE-AI", b"ai.example"))
 X
 docker exec $R-wan mkdir -p /tmp/web/lists /tmp/web/junk
 docker cp -q "$WORK/geosite.dat" $R-wan:/tmp/web/lists/geosite.dat
 docker exec $R-wan sh -c 'echo "<html>blocked</html>" > /tmp/web/junk/geosite.dat; echo "vless://x" > /tmp/web/broken; echo "vless://00000000-0000-4000-8000-000000000000@10.99.0.1:443?security=reality&pbk=nonsense#Refused" > /tmp/web/rejected'
+mkdir -p "$WORK/web" "$WORK/old/opt/zapret2"
+python3 -I scripts/test/zapret-releases.py "$Z2FILE" "$WORK/web" "$WORK/old/opt/zapret2"
+docker cp -q "$WORK/web/." $R-wan:/tmp/web/
 docker exec $R-cli sh -c 'ip addr flush dev eth0; ip addr add 192.168.1.50/24 dev eth0
 	ip route add default via 192.168.1.1; echo nameserver 192.168.1.1 > /etc/resolv.conf'
 for _ in $(seq 1 20); do docker exec $R ubus list luci.mirax >/dev/null 2>&1 && break; sleep 1; done
 sleep 1
 docker exec $R sh /tmp/router.sh "$(docker inspect -f "{{(index .NetworkSettings.Networks \"$R-lan\").MacAddress}}" $R)" >/dev/null 2>&1
 
+finish() {
+	printf '\n'
+	if [ "$fail" -eq 0 ]; then
+		printf '\033[32mall checks passed\033[0m\n'
+	else
+		printf '\033[31m%d check(s) failed\033[0m\n' "$fail"
+	fi
+	exit "$fail"
+}
+
+# The parts about zapret do not depend on the rest or on each other: each gets
+# a router of its own whose VPN is simply up, and they run at the same time.
+case "${ONLY:-}" in
+	traffic|versions|safety|moving)
+		run 'mirax sub import Main http://10.99.0.101/good; uci add_list mirax.routing.community=telegram; uci commit mirax; mkdir -p /etc/mirax/assets; curl -s -o /etc/mirax/assets/geosite.dat http://10.99.0.101/lists/geosite.dat; mirax enable' >/dev/null
+		. scripts/test/zapret-checks.sh
+		"zapret_$ONLY"
+		finish ;;
+	'')
+		for part in traffic versions safety moving; do
+			ONLY=$part bash scripts/container-test.sh > "$WORK/$part.log" 2>&1 &
+			parts="${parts:-} $part:$!"
+		done ;;
+esac
+
 # ---- the code by itself ----------------------------------------------------------
 
 say "sources"
-try 'for f in /usr/bin/mirax /usr/lib/mirax/*.sh /etc/init.d/mirax /etc/hotplug.d/iface/95-mirax; do sh -n $f || exit 1; done' "shell scripts parse"
+try 'for f in /usr/bin/mirax /usr/lib/mirax/*.sh /etc/init.d/mirax /etc/init.d/mirax-zapret /etc/hotplug.d/iface/9*; do sh -n $f || exit 1; done' "shell scripts parse"
 try 'for f in /usr/share/mirax/*.uc /usr/share/mirax/portal/index.uc /usr/libexec/rpcd/luci.mirax; do ucode -c -o /dev/null $f || exit 1; done' "ucode compiles"
 try 'f=/tmp/network.sh.orig; grep -q "l4proto tcp socket transparent 1 meta mark" $f && grep -q "l4proto tcp socket transparent 1 return" $f && ! grep -q "udp } socket transparent" $f' \
 	"the socket shortcut matches TCP only"
@@ -185,8 +229,11 @@ sees 203.0.113.9 200 "traffic flows after the switch"
 
 say "the engine dies"
 # Past the drain of the last switch, or the old engine would answer for it.
-run 'sleep 4; kill -9 $(engine)' >/dev/null
-[ "$(lan site.example)" = 000 ] && ok "everything stops, names included (this is the outage)" || bad "the outage did not happen, the rest proves nothing"
+# The watchdog holds still for a moment, or it may be quicker than we can look.
+run 'sleep 4; kill -STOP $(watchdog); kill -9 $(engine)' >/dev/null
+out="$(lan site.example)"
+run 'kill -CONT $(watchdog)' >/dev/null
+[ "$out" = 000 ] && ok "everything stops, names included (this is the outage)" || bad "the outage did not happen, the rest proves nothing"
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do [ "$(lan site.example)" = 200 ] && break; sleep 1; done
 sees site.example 200 "the LAN is back without anybody's help"
 sees 203.0.113.9  200 "and so is the tunnel"
@@ -247,6 +294,20 @@ for i in $(seq 1 40); do run '[ -s /etc/mirax/assets/geosite.dat ]' >/dev/null &
 try '[ -s /etc/mirax/assets/geosite.dat ]' "missing lists are fetched without being asked"
 sleep 4
 
+say "the ready-made lists"
+run 'cp /etc/config/mirax /tmp/lists.keep; uci add_list mirax.routing.community=telegram; uci add_list mirax.routing.community=google_ai; uci add_list mirax.routing.community=roblox; uci commit mirax' >/dev/null
+try 'mirax apply && grep -q "geosite:google-ai" $(config) && grep -q "geosite:telegram" $(config)' "a list whose name is spelled differently in the file works"
+try '! grep -q roblox $(config) && logread | grep -q "\"roblox\" is not in geosite.dat"' "one the file does not have is skipped, not fatal"
+try 'login; rpc "$SID" luci.mirax lists "{}" | grep -q "\"google_ai\": *\[ *\"ai.example\""' "the panel can show what is inside"
+where() { run "login; rpc \"\$SID\" luci.mirax where '{\"site\":\"$1\"}'"; }
+expect() { local out; out="$(where "$1")"; case "$out" in *$2*) ok "$3" ;; *) bad "$3" "$out" ;; esac; }
+expect https://www.ai.example/x '"kind":"list","name":"google_ai","entry":"ai.example"' "and tells which list a site is in"
+expect 203.0.113.7 '"to":"vpn","kind":"subnet"' "an address is found by its subnet"
+expect 192.168.5.5 '"to":"direct","kind":"exclude"' "exceptions come first"
+expect nowhere.example '"hits":[]' "a site nothing mentions goes directly"
+try 'login; rpc "$SID" luci.mirax where "{\"site\":\"x\u0027;touch /tmp/pwned;\u0027\"}" | grep -q "\"error\"" && [ ! -e /tmp/pwned ]' "nonsense is turned away and not run"
+run 'cp /tmp/lists.keep /etc/config/mirax; mirax apply' >/dev/null
+
 say "the network restarts"
 run 'ip rule del pref 1602; ip addr del 192.168.1.2/24 dev br-lan; ACTION=ifup INTERFACE=lan sh /etc/hotplug.d/iface/95-mirax; sleep 5' >/dev/null
 try '. /usr/lib/mirax/network.sh; mirax_steering_complete' "the route comes back"
@@ -279,10 +340,8 @@ try 'login; job "{\"action\":\"sub_import\",\"args\":[\"Other\",\"http://10.99.0
 try 'login; job "{\"action\":\"disable\",\"args\":[]}"; sleep 4; [ "$(engines)" = 0 ] && ! nft list table inet mirax && [ "$(uci get mirax.main.enabled)" = 0 ]' "the power button turns it off for good"
 try '/etc/init.d/mirax stop; uci get uhttpd.main.listen_http | grep -q "0.0.0.0:80" && ! ip addr show br-lan | grep -q 192.168.1.2/' "stopping the service gives LuCI its listener back"
 
-printf '\n'
-if [ "$fail" -eq 0 ]; then
-	printf '\033[32mall checks passed\033[0m\n'
-else
-	printf '\033[31m%d check(s) failed\033[0m\n' "$fail"
-fi
-exit "$fail"
+for part in ${parts:-}; do
+	wait "${part#*:}" || fail=$((fail + 1))
+	sed '/^==>/d; /checks\{0,1\}\((s)\)\{0,1\} \(passed\|failed\)/d' "$WORK/${part%%:*}.log"
+done
+finish
