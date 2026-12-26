@@ -2,42 +2,28 @@
 'require view';
 'require form';
 'require tools.widgets as widgets';
-'require ui';
-'require mirax.actions as actions';
-
-var call = actions.call;
+'require mirax.actions as mirax';
 
 return view.extend({
 	render: function() {
 		var m, s, o;
 
-		m = new form.Map('mirax', _('Настройки Mirax'),
-			_('Подписка, туннель и параметры прозрачного прокси.'));
+		m = new form.Map('mirax');
 
-		s = m.section(form.NamedSection, 'main', 'main', _('Основное'));
+		s = m.section(form.NamedSection, 'main', 'main');
+		s.tab('dns', _('DNS'));
+		s.tab('engine', _('Работа VPN'));
+		s.tab('portal', _('Личные страницы'));
+		s.tab('expert', _('Для опытных'));
 
-		o = s.option(form.Flag, 'enabled', _('Включить VPN'),
-			_('Выключено — Xray может работать, но клиенты в туннель не направляются.'));
+		// ---- DNS ----
+		o = s.taboption('dns', form.Flag, 'dns_hijack', _('Защищённый DNS'),
+			_('Запросы идут по шифрованному каналу, и провайдер не может подменить ответы.'));
+		o.default = '1';
 		o.rmempty = false;
 
-		o = s.option(form.Value, 'subscription_url', _('URL подписки'),
-			_('Адрес подписки как есть. HWID устройства сохраняется между обновлениями.'));
-		o.placeholder = 'https://provider.example/abcdef';
-
-		o = s.option(form.Value, 'active_node', _('Активная нода'),
-			_('Обычно меняется на вкладке «Обзор». Здесь — на случай ручной правки.'));
-		o.rmempty = true;
-
-		s = m.section(form.NamedSection, 'main', 'main', _('DNS'));
-
-		o = s.option(form.Flag, 'dns_hijack', _('Перехватывать DNS'),
-			_('dnsmasq начинает спрашивать Xray, тот резолвит по DoH. Снимает подмену ответов провайдером.'));
-		o.rmempty = false;
-
-		// Editable combobox: pick a known resolver or type your own.
-		o = s.option(form.Value, 'dns_upstream', _('DoH-сервер'),
-			_('Можно выбрать из списка или вписать свой адрес — ' +
-			  'полный URL или просто хост, тогда путь /dns-query подставится сам.'));
+		o = s.taboption('dns', form.Value, 'dns_upstream', _('Сервер'),
+			_('Выберите из списка или впишите свой: адрес целиком или только имя.'));
 		o.depends('dns_hijack', '1');
 		o.placeholder = 'https://dns.google/dns-query';
 		[
@@ -48,14 +34,13 @@ return view.extend({
 			[ 'https://doh.opendns.com/dns-query',     'OpenDNS' ],
 			[ 'https://dns.controld.com/comss',        'Comss.one (обходит часть блокировок)' ],
 			[ 'https://dns.nextdns.io',                'NextDNS' ]
-		].forEach(function(p) { o.value(p[0], p[1] + ' — ' + p[0]); });
+		].forEach(function(p) { o.value(p[0], p[1]); });
 
-		o = s.option(form.Value, 'dns_bootstrap', _('Bootstrap DNS'),
-			_('Обычный UDP-резолвер: им находится сам DoH-сервер, ' +
-			  'через него же отвечает перехват DNS, пока туннель поднимается.'));
+		o = s.taboption('dns', form.Value, 'dns_bootstrap', _('Запасной DNS'),
+			_('Обычный DNS. Нужен, чтобы найти сам защищённый сервер, и выручает, если тот молчит.'));
 		o.depends('dns_hijack', '1');
 		o.placeholder = '9.9.9.9';
-		o.datatype = 'ipaddr';
+		o.datatype = 'ip4addr("nomask")';
 		[
 			[ '9.9.9.9',         'Quad9' ],
 			[ '1.1.1.1',         'Cloudflare' ],
@@ -63,73 +48,90 @@ return view.extend({
 			[ '77.88.8.8',       'Яндекс' ],
 			[ '94.140.14.14',    'AdGuard' ],
 			[ '208.67.222.222',  'OpenDNS' ]
-		].forEach(function(p) { o.value(p[0], p[1] + ' — ' + p[0]); });
+		].forEach(function(p) { o.value(p[0], p[1] + ' (' + p[0] + ')'); });
 
-		o = s.option(form.Value, 'dns_listen', _('Адрес прослушивания'));
-		o.depends('dns_hijack', '1');
-		o.placeholder = '127.0.0.42';
-		o.datatype = 'ipaddr';
+		// ---- engine ----
+		o = s.taboption('engine', form.Flag, 'handover', _('Переключать без обрыва'),
+			_('Новый Xray запускается рядом со старым, поэтому открытые соединения не рвутся. ' +
+			  'На несколько секунд нужно около 50 МБ памяти. Если её нет, будет обычный перезапуск.'));
+		o.default = '1';
+		o.rmempty = false;
 
-		s = m.section(form.NamedSection, 'main', 'main', _('Прозрачный прокси'));
+		o = s.taboption('engine', form.Value, 'memory_limit', _('Предел памяти Xray, МБ'),
+			_('Пустое поле: роутер подберёт сам, около четверти всей памяти. 0: без предела.'));
+		o.placeholder = _('авто');
+		o.datatype = 'or(0, range(32, 4096))';
 
-		o = s.option(form.Value, 'tproxy_port', _('Порт tproxy'));
-		o.placeholder = '1602';
+		o = s.taboption('engine', form.ListValue, 'log_level', _('Подробность журнала'));
+		o.default = 'warning';
+		o.value('error', _('Только ошибки'));
+		o.value('warning', _('Ошибки и предупреждения'));
+		o.value('info', _('Подробно'));
+		o.value('debug', _('Для отладки'));
+		o.value('none', _('Не вести'));
+
+		o = s.taboption('engine', form.Flag, 'access_log', _('Записывать каждое соединение'),
+			_('Журнал всех открытых сайтов. Хранится в памяти роутера, поэтому включайте ненадолго.'));
+		o.default = '0';
+
+		// ---- portal ----
+		o = s.taboption('portal', form.Flag, 'portal_enabled', _('Личные страницы в домашней сети'),
+			_('Каждый правит свой список без доступа к настройкам роутера. Пароля на страницах нет.'));
+		o.default = '1';
+		o.rmempty = false;
+
+		o = s.taboption('portal', form.Value, 'portal_domain', _('Домен'));
+		o.depends('portal_enabled', '1');
+		o.placeholder = 'mirax.cfg';
+		o.datatype = 'hostname';
+
+		o = s.taboption('portal', form.Value, 'portal_ip', _('Адрес'),
+			_('Свободный адрес из домашней сети.'));
+		o.depends('portal_enabled', '1');
+		o.placeholder = '192.168.0.2';
+		o.datatype = 'ip4addr("nomask")';
+
+		o = s.taboption('portal', form.Value, 'portal_port', _('Порт'));
+		o.depends('portal_enabled', '1');
+		o.placeholder = '80';
 		o.datatype = 'port';
 
-		o = s.option(widgets.DeviceSelect, 'lan_device', _('LAN-интерфейс'),
-			_('В туннель направляется только трафик, пришедший с этого интерфейса.'));
+		// ---- expert ----
+		o = s.taboption('expert', widgets.DeviceSelect, 'lan_device', _('Домашняя сеть'),
+			_('В VPN попадает только трафик с этого интерфейса.'));
 		o.noaliases = true;
-		o.nobridges = false;
 		o.default = 'br-lan';
 
-		o = s.option(form.Value, 'route_mark', _('fwmark'));
-		o.placeholder = '0x1602';
+		o = s.taboption('expert', form.Value, 'dns_listen', _('Адрес DNS в Xray'));
+		o.placeholder = '127.0.0.42';
+		o.datatype = 'ip4addr("nomask")';
 
-		o = s.option(form.Value, 'route_table', _('Таблица маршрутизации'));
+		o = s.taboption('expert', form.Value, 'tproxy_port', _('Порт прозрачного прокси'),
+			_('При переключении без обрыва занимается ещё и порт на 2 больше.'));
 		o.placeholder = '1602';
-		o.datatype = 'uinteger';
+		o.datatype = 'range(1, 65533)';
 
-		s = m.section(form.NamedSection, 'main', 'main', _('Прочее'));
-
-		o = s.option(form.ListValue, 'log_level', _('Уровень логов Xray'));
-		[ 'debug', 'info', 'warning', 'error', 'none' ].forEach(function(l) { o.value(l, l); });
-
-		o = s.option(form.Value, 'ruleset_cache_ttl', _('Время жизни кеша списков, с'),
-			_('Пока кеш свежее этого возраста, списки не перекачиваются.'));
-		o.placeholder = '600';
-		o.datatype = 'uinteger';
-
-		o = s.option(form.Value, 'bootstrap_port', _('Порт bootstrap-туннеля'),
-			_('Временный SOCKS, через который качаются списки и замеряется задержка. Поднимается только на время операции.'));
+		o = s.taboption('expert', form.Value, 'bootstrap_port', _('Порт проверочного туннеля'),
+			_('Через него загружаются списки и замеряется задержка.'));
 		o.placeholder = '1603';
 		o.datatype = 'port';
 
+		o = s.taboption('expert', form.Value, 'route_mark', _('Метка пакетов (fwmark)'));
+		o.placeholder = '0x1602';
+		o.validate = function(section_id, value) {
+			return !value || /^(0x[0-9a-f]{1,8}|\d+)$/i.test(value) || _('Нужно число, например 0x1602');
+		};
+
+		o = s.taboption('expert', form.Value, 'route_table', _('Таблица маршрутизации'));
+		o.placeholder = '1602';
+		o.datatype = 'range(1, 65535)';
+
 		return m.render().then(function(rendered) {
-			return E([], [ actions.bar(), rendered ]);
+			return mirax.wrap([ E('h2', {}, _('Настройки')), mirax.bar(), rendered ]);
 		});
 	},
 
-	// handleSave only stages the edits - committing them is what the base
-	// handleSaveApply does, and this page replaces it. Commit and rebuild
-	// happen together on the router so they cannot get out of order; if that
-	// fails, say why and fall back to LuCI's own apply rather than leaving
-	// the edit staged in silence.
-	handleSaveApply: function(ev, mode) {
-		return this.handleSave(ev).then(function() {
-			return call.saveApply();
-		}).then(function(res) {
-			if (!res || res.success !== true)
-				throw new Error((res && res.output) || 'save_apply gave no answer');
-
-			ui.addNotification(null, E('p', _('Применено')), 'info');
-			window.setTimeout(function() { window.location.reload(); }, 800);
-		}).catch(function(err) {
-			ui.addNotification(null, [
-				E('p', _('Mirax не смог применить: ') + (err.message || err)),
-				E('p', _('Фиксирую изменения штатным способом LuCI.'))
-			], 'warning');
-			return ui.changes.apply(mode == '0');
-		});
+	handleSaveApply: function(ev) {
+		return mirax.saveApply(this, ev);
 	}
-
 });

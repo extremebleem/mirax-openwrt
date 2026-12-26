@@ -1,5 +1,5 @@
 #
-# OpenWrt package: mirax - sing-box VPN control with a LuCI front-end.
+# OpenWrt package: mirax - Xray VPN control with a LuCI front-end.
 #
 # Build with an OpenWrt SDK matching the target (24.10, aarch64_cortex-a53):
 #   cp -r package/mirax <sdk>/package/mirax
@@ -8,7 +8,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mirax
-PKG_VERSION:=0.1.0
+PKG_VERSION:=0.2.0
 PKG_RELEASE:=1
 
 PKG_MAINTAINER:=Mirax
@@ -20,7 +20,7 @@ define Package/mirax
   SECTION:=net
   CATEGORY:=Network
   SUBMENU:=VPN
-  TITLE:=sing-box VPN control (subscription, routing, node switching)
+  TITLE:=Xray VPN control (subscription, routing, node switching)
   # Deliberately no xray-core dependency: the feed ships 25.1.30, which
   # cannot complete REALITY against current servers. Install the upstream
   # binary with scripts/install-xray.sh instead.
@@ -61,10 +61,10 @@ define Package/mirax/postinst
 rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
 
 echo "mirax installed. Needs Xray >= 26 at /usr/bin/xray."
-echo "Then set the subscription URL and enable it:"
-echo "  uci set mirax.main.subscription_url='https://...'"
-echo "  uci set mirax.main.enabled=1; uci commit mirax"
-echo "  mirax update"
+echo "Then import a subscription and turn it on, in LuCI under"
+echo "Services -> Mirax or here:"
+echo "  mirax sub import home 'https://...'"
+echo "  mirax enable"
 exit 0
 endef
 
@@ -72,7 +72,8 @@ define Package/mirax/prerm
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
 
-/usr/bin/mirax stop >/dev/null 2>&1
+# Stops the engine and gives LuCI its original listener back.
+/etc/init.d/mirax stop >/dev/null 2>&1
 /etc/init.d/mirax disable >/dev/null 2>&1
 exit 0
 endef

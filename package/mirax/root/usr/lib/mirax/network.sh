@@ -3,40 +3,81 @@
 
 . /usr/lib/mirax/common.sh
 
-DNSMASQ_CONF='/tmp/dnsmasq.d/mirax.conf'
+# Where dnsmasq actually looks for extra configuration. OpenWrt 24.10 gives
+# every instance a directory of its own (/tmp/dnsmasq.<section>.d); before
+# that, or when confdir is set by hand, it is something else. The generated
+# config knows, so ask it - a file in the wrong directory is ignored without
+# a word, and the DNS interception silently does nothing.
+mirax_dnsmasq_dir() {
+	local dir section
+	dir="$(sed -n 's/^conf-dir=\([^,]*\).*/\1/p' /var/etc/dnsmasq.conf* 2>/dev/null | head -1)"
+
+	if [ -z "$dir" ]; then
+		dir="$(uci -q get dhcp.@dnsmasq[0].confdir)"
+		dir="${dir%%,*}"
+	fi
+	if [ -z "$dir" ]; then
+		if grep -q 'dnsmasq${cfg:+' /etc/init.d/dnsmasq 2>/dev/null; then
+			section="$(uci -q show dhcp.@dnsmasq[0] | sed -n 's/^dhcp\.\([^.=]*\)=dnsmasq$/\1/p')"
+			case "$section" in
+				@*) section="$(ucode -e 'import { cursor } from "uci";
+					let c = cursor(); c.load("dhcp");
+					c.foreach("dhcp", "dnsmasq", s => { print(s[".name"]); return false; });')" ;;
+			esac
+			dir="/tmp/dnsmasq${section:+.$section}.d"
+		else
+			dir='/tmp/dnsmasq.d'
+		fi
+	fi
+	echo "$dir"
+}
+
+# Install stdin as $1 in dnsmasq's directory and restart it if that changed
+# anything. A reload only makes dnsmasq re-read hosts files; options dropped
+# into conf-dir need a restart, which costs a second of failed lookups.
+mirax_dnsmasq_put() {
+	local dir stale
+	dir="$(mirax_dnsmasq_dir)"
+	mkdir -p "$dir"
+
+	# Left behind by a version that wrote to a fixed path.
+	stale="/tmp/dnsmasq.d/$1"
+	[ "$dir" != '/tmp/dnsmasq.d' ] && rm -f "$stale"
+
+	mirax_write_if_changed "$dir/$1" || return 0
+	chmod 644 "$dir/$1"
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+}
+
+mirax_dnsmasq_drop() {
+	local dir
+	dir="$(mirax_dnsmasq_dir)"
+	[ -f "$dir/$1" ] || return 0
+	rm -f "$dir/$1"
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+}
 
 mirax_nft_file() { echo "/tmp/mirax/mirax.nft"; }
 
 _nft_set_elements() {
-	# Join UCI list values into an nft set element list, skipping the comment
-	# lines the LuCI text editor allows. Done in ucode because these entries
-	# may contain spaces, which `for x in $(uci get ...)` would tear apart.
+	# UCI list -> nft set elements, without the comments the text editor
+	# allows and without anything that is not an IPv4 range: one bad line
+	# would make nft refuse the whole table.
 	ucode -e '
 		import { cursor } from "uci";
+		import { active_entries, clean_subnet } from "mirax";
 		let c = cursor();
 		c.load("mirax");
-
-		let v = c.get("mirax", "routing", ARGV[0]);
-		if (v == null || v == "")
-			exit(0);
-
-		let raw = (type(v) == "array") ? v : [ v ];
-		let out = [];
-		for (let item in raw) {
-			item = trim("" + item);
-			if (item == "" || substr(item, 0, 1) == "#")
-				continue;
-			push(out, item);
-		}
-		print(join(", ", out));
+		print(join(", ", filter(map(active_entries(c.get("mirax", "routing", ARGV[0])),
+		                            s => clean_subnet(s)), s => s != null)));
 	' -- "$1"
 }
 
 # $1 optional tproxy port; defaults to the active slot's.
 mirax_nft_build() {
-	local mark port lan file v4 v6
+	local mark port lan file v4
 	mark="$(mirax_get main route_mark 0x1602)"
-	port="${1:-$(mirax_slot_port "$(mirax_slot_active)")}"
+	port="${1:-$(mirax_engine_port "$(mirax_slot_active)")}"
 	lan="$(mirax_get main lan_device br-lan)"
 	file="$(mirax_nft_file)"
 
@@ -92,9 +133,9 @@ mirax_nft_apply() {
 	local file
 	file="$(mirax_nft_build "${1:-}")"
 
-	nft -c -f "$file" || mirax_die "generated nftables ruleset is invalid ($file)"
-
-	nft -f "$file" || mirax_die "failed to load nftables ruleset"
+	# A load is one transaction: it either replaces the table or changes
+	# nothing, so there is no point in a separate dry run.
+	nft -f "$file" || { mirax_err "nftables refused the ruleset ($file)"; return 1; }
 
 	mirax_log "nftables table inet $NFT_TABLE loaded"
 }
@@ -107,8 +148,6 @@ mirax_nft_retarget() {
 	mirax_steering_active || return 1
 
 	file="$(mirax_nft_build "$port")"
-	nft -c -f "$file" || { mirax_err "retarget ruleset is invalid"; return 1; }
-
 	if nft -f "$file"; then
 		mirax_log "steering now points at 127.0.0.1:$port"
 		return 0
@@ -123,65 +162,65 @@ mirax_nft_clear() {
 	rm -f "$(mirax_nft_file)"
 }
 
+# The ip built into BusyBox - what a stock install has - only knows table
+# numbers up to 255 and refuses the default of 1602. ip-full takes any.
+mirax_route_table() {
+	local table
+	table="$(mirax_get main route_table 1602)"
+	if [ "$table" -gt 255 ] 2>/dev/null; then
+		case "$(readlink -f "$(command -v ip)")" in
+			*/busybox) table=162 ;;
+		esac
+	fi
+	echo "$table"
+}
+
 mirax_route_apply() {
 	local mark table
 	mark="$(mirax_get main route_mark 0x1602)"
-	table="$(mirax_get main route_table 1602)"
+	table="$(mirax_route_table)"
 
-	ip rule del fwmark "$mark" lookup "$table" 2>/dev/null
-	ip rule add fwmark "$mark" lookup "$table" pref 1602
-	ip route replace local default dev lo table "$table"
+	while ip rule del pref 1602 2>/dev/null; do :; done
+	ip rule add fwmark "$mark" lookup "$table" pref 1602 \
+		&& ip route replace local default dev lo table "$table" \
+		|| { mirax_err "cannot install the policy route"; return 1; }
 
 	mirax_log "policy route: fwmark $mark -> table $table"
 }
 
 mirax_route_clear() {
-	local mark table
-	mark="$(mirax_get main route_mark 0x1602)"
-	table="$(mirax_get main route_table 1602)"
+	local table
+	table="$(mirax_route_table)"
 
-	while ip rule del fwmark "$mark" lookup "$table" 2>/dev/null; do :; done
+	while ip rule del pref 1602 2>/dev/null; do :; done
 	ip route flush table "$table" 2>/dev/null
 }
 
 mirax_dns_apply() {
 	local listen
 
-	[ "$(mirax_get main dns_hijack 1)" = "1" ] || { mirax_dns_clear; return 0; }
+	listen="$(mirax_engine_dns "$(mirax_slot_active)")"
+	[ -n "$listen" ] || { mirax_dns_clear; return 0; }
 
-	listen="$(mirax_get main dns_listen 127.0.0.42)"
-
-	mkdir -p /tmp/dnsmasq.d
-
-	# A reload only makes dnsmasq re-read hosts files; options dropped into
-	# conf-dir need a restart. That restart costs a second of failed lookups,
-	# so it only happens when the file actually changed.
-	if ! {
+	{
 		echo "# generated by mirax - do not edit"
 		echo "no-resolv"
 		echo "server=$listen#53"
-	} | mirax_write_if_changed "$DNSMASQ_CONF"; then
-		return 0
-	fi
-
-	/etc/init.d/dnsmasq restart >/dev/null 2>&1
-	mirax_log "dnsmasq now forwards to $listen#53"
+	} | mirax_dnsmasq_put mirax.conf
 }
 
 mirax_dns_clear() {
-	[ -f "$DNSMASQ_CONF" ] || return 0
-	rm -f "$DNSMASQ_CONF"
-	/etc/init.d/dnsmasq restart >/dev/null 2>&1
-	mirax_log "dnsmasq restored to its own upstreams"
+	mirax_dnsmasq_drop mirax.conf
 }
 
 # ---- the hold ---------------------------------------------------------------
 #
-# While Xray restarts, the steering rules still point at a tproxy port with
-# nothing behind it, and the kernel answers with RST - so every client gets an
-# instant "connection refused" instead of a pause. Dropping those packets
-# instead makes the client retransmit: the connection waits a few seconds and
-# then goes through, which is what a brief restart should feel like.
+# While Xray restarts there is nothing behind the tproxy port, and what the
+# steering rules match either gets an RST or slips past them to the plain
+# route - an instant error, or a request for a blocked site leaving outside the
+# tunnel. Dropping those packets instead makes the client retransmit: the
+# connection waits a few seconds and then goes through, which is what a brief
+# restart should feel like.
 #
 # Runs at a slightly earlier priority than the steering chain so the drop wins
 # while it exists, and is deleted the moment Xray is listening again.
@@ -193,7 +232,7 @@ mirax_hold_active() {
 }
 
 mirax_hold_up() {
-	local lan file
+	local lan file own timeout
 
 	[ "$(mirax_get main hold_on_restart 1)" = '1' ] || return 0
 	mirax_steering_active || return 0
@@ -228,14 +267,18 @@ mirax_hold_up() {
 
 		# A hold that outlives the process that set it would silently take
 		# the LAN offline, so it expires on its own no matter what happens
-		# to us.
+		# to us. The token keeps an old timer from ending a newer hold.
+		own="$$.$(cut -d' ' -f1 /proc/uptime)"
+		timeout="$(mirax_get main hold_timeout 30)"
+		echo "$own" > "$MIRAX_STATE/hold"
 		(
-			sleep "$(mirax_get main hold_timeout 30)"
+			sleep "$timeout"
+			[ "$(cat "$MIRAX_STATE/hold" 2>/dev/null)" = "$own" ] || exit 0
 			if nft list chain inet "$NFT_TABLE" hold >/dev/null 2>&1; then
 				nft delete chain inet "$NFT_TABLE" hold 2>/dev/null
 				logger -t mirax -p daemon.err -- "hold expired on its own - the restart never finished"
 			fi
-		) >/dev/null 2>&1 &
+		) </dev/null >/dev/null 2>&1 8>&- 9>&- &
 
 		return 0
 	fi
@@ -245,6 +288,7 @@ mirax_hold_up() {
 }
 
 mirax_hold_down() {
+	rm -f "$MIRAX_STATE/hold"
 	mirax_hold_active || return 0
 	nft delete chain inet "$NFT_TABLE" hold 2>/dev/null
 	rm -f "$(mirax_hold_file)"
@@ -261,10 +305,26 @@ mirax_offload_warning() {
 }
 
 mirax_steering_up() {
-	mirax_nft_apply
-	mirax_route_apply
+	mirax_nft_apply && mirax_route_apply || return 1
 	mirax_dns_apply
 	mirax_offload_warning
+	return 0
+}
+
+# All three pieces, not only the table: a network restart takes the route in
+# our table away with the loopback interface, and marked packets then go
+# nowhere while the ruleset still looks fine.
+mirax_steering_complete() {
+	local table slot dns
+	table="$(mirax_route_table)"
+	slot="$(mirax_slot_active)"
+	dns="$(mirax_engine_dns "$slot")"
+
+	nft list chain inet "$NFT_TABLE" prerouting 2>/dev/null \
+		| grep -q ":$(mirax_engine_port "$slot") " || return 1
+	ip rule 2>/dev/null | grep -q '^1602:' || return 1
+	ip route show table "$table" 2>/dev/null | grep -q '^local default' || return 1
+	[ -z "$dns" ] || grep -qxF "server=$dns#53" "$(mirax_dnsmasq_dir)/mirax.conf" 2>/dev/null
 }
 
 mirax_steering_down() {

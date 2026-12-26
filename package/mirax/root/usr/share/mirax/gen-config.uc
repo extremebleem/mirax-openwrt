@@ -8,10 +8,11 @@
 
 import { readfile, writefile } from 'fs';
 import { cursor } from 'uci';
-
-const NODES_FILE   = '/etc/mirax/nodes.txt';
-const CATALOG_FILE = '/usr/share/mirax/catalog.json';
-const GEOSITE      = '/etc/mirax/assets/geosite.dat';
+import {
+	CATALOG_FILE, GEOSITE_FILE, NODES_FILE,
+	active_entries, clean_domain, clean_subnet, file_size,
+	find_node, to_outbound, usable_nodes
+} from 'mirax';
 
 const TAG_PROXY  = 'proxy';
 const TAG_DIRECT = 'direct';
@@ -32,217 +33,45 @@ function opt(section, name, fallback) {
 	return (v == null || v == '') ? fallback : v;
 }
 
-function list(section, name) {
-	let v = uci.get('mirax', section, name);
-	if (v == null || v == '')
-		return [];
-
-	let raw = (type(v) == 'array') ? v : [v];
+// Entries are typed by people, on two different pages. One that makes no
+// sense is left out with a note in the log: Xray refuses a config with a
+// malformed address in it, so passing it on would take the VPN down for
+// everybody because of one person's typo.
+function cleaned(items, clean, what) {
 	let out = [];
-
-	// These lists are edited as free text, so they carry comments: a line
-	// starting with # is how an entry is parked without deleting it.
-	for (let item in raw) {
-		item = trim('' + item);
-		if (item == '' || substr(item, 0, 1) == '#')
-			continue;
-		push(out, item);
-	}
-	return out;
-}
-
-function hexval(c) {
-	if (c >= 48 && c <= 57)  return c - 48;
-	if (c >= 97 && c <= 102) return c - 87;
-	if (c >= 65 && c <= 70)  return c - 55;
-	return -1;
-}
-
-function urldecode(s) {
-	let out = '';
-	for (let i = 0; i < length(s); i++) {
-		let c = substr(s, i, 1);
-		if (c == '%' && i + 2 < length(s)) {
-			let hi = hexval(ord(s, i + 1)), lo = hexval(ord(s, i + 2));
-			if (hi >= 0 && lo >= 0) {
-				out += chr(hi * 16 + lo);
-				i += 2;
-				continue;
-			}
-		}
-		out += (c == '+') ? ' ' : c;
-	}
-	return out;
-}
-
-function parse_query(q) {
-	let params = {};
-	for (let pair in split(q, '&')) {
-		if (pair == '')
-			continue;
-		let eq = index(pair, '=');
-		if (eq < 0)
-			params[urldecode(pair)] = '';
+	for (let item in items) {
+		let v = clean(item);
+		if (v == null)
+			warn('mirax: "' + item + '" is not a valid ' + what + ', skipped\n');
 		else
-			params[urldecode(substr(pair, 0, eq))] = urldecode(substr(pair, eq + 1));
+			push(out, v);
 	}
-	return params;
-}
-
-// vless://<uuid>@<host>:<port>?<params>#<name>
-function parse_uri(line) {
-	let m = match(line, /^([a-z0-9]+):\/\/([^@]+)@([^:\/?#]+):([0-9]+)(\?[^#]*)?(#.*)?$/);
-	if (!m)
-		return null;
-
-	return {
-		scheme: m[1],
-		id:     urldecode(m[2]),
-		server: m[3],
-		port:   +m[4],
-		params: parse_query(m[5] ? substr(m[5], 1) : ''),
-		tag:    m[6] ? urldecode(substr(m[6], 1)) : (m[3] + ':' + m[4])
-	};
+	return out;
 }
 
 // Routing entries contributed by the per-person profiles. Each profile is
 // edited separately - from LuCI or from its own page on the local domain -
 // so that two people can manage their own domains without stepping on each
 // other's list.
-function profile_entries(option) {
-	let out = [];
+function merged(option, clean, what) {
+	let items = active_entries(uci.get('mirax', 'routing', option));
 
 	uci.foreach('mirax', 'profile', function(s) {
-		if (s.enabled == '0')
-			return;
-
-		let v = s[option];
-		if (v == null || v == '')
-			return;
-
-		for (let item in (type(v) == 'array') ? v : [ v ]) {
-			item = trim('' + item);
-			if (item == '' || substr(item, 0, 1) == '#')
-				continue;
-			push(out, item);
-		}
+		if (s.enabled != '0')
+			push(items, ...active_entries(s[option]));
 	});
 
-	return out;
-}
-
-// Shared list plus every profile's, de-duplicated.
-function merged(section, option) {
-	let seen = {}, out = [];
-
-	for (let item in list(section, option))
-		if (!seen[item]) { seen[item] = true; push(out, item); }
-
-	for (let item in profile_entries(option))
-		if (!seen[item]) { seen[item] = true; push(out, item); }
-
-	return out;
-}
-
-function read_nodes() {
-	let raw = readfile(NODES_FILE);
-	if (!raw)
-		return [];
-
-	let out = [];
-	for (let line in split(raw, '\n')) {
-		line = trim(line);
-		if (line == '' || substr(line, 0, 1) == '#')
-			continue;
-		let n = parse_uri(line);
-		if (n)
-			push(out, n);
-	}
-	return out;
-}
-
-// Only VLESS is supported: Xray has no hysteria2, and that is the one
-// protocol in this subscription it cannot carry.
-function stream_settings(n) {
-	let p = n.params;
-	let net = p.type ? p.type : 'tcp';
-
-	let ss = { network: net };
-
-	if (p.security == 'reality') {
-		ss.security = 'reality';
-		ss.realitySettings = {
-			serverName:  p.sni ? p.sni : '',
-			publicKey:   p.pbk ? p.pbk : '',
-			shortId:     p.sid ? p.sid : '',
-			fingerprint: p.fp  ? p.fp  : 'chrome',
-			spiderX:     p.spx ? p.spx : '/'
-		};
-	}
-	else if (p.security == 'tls') {
-		ss.security = 'tls';
-		ss.tlsSettings = {
-			serverName: p.sni ? p.sni : n.server,
-			allowInsecure: false
-		};
-		if (p.fp)
-			ss.tlsSettings.fingerprint = p.fp;
-		if (p.alpn)
-			ss.tlsSettings.alpn = split(p.alpn, ',');
-	}
-
-	if (net == 'tcp')
-		ss.tcpSettings = { header: { type: 'none' } };
-	else if (net == 'ws')
-		ss.wsSettings = { path: p.path ? p.path : '/',
-		                  headers: p.host ? { Host: p.host } : {} };
-	else if (net == 'grpc')
-		ss.grpcSettings = { serviceName: p.serviceName ? p.serviceName : '' };
-
-	return ss;
-}
-
-function p_or(v, d) {
-	return (v == null || v == '') ? d : v;
-}
-
-function to_outbound(n, tag) {
-	return {
-		tag: tag,
-		protocol: 'vless',
-		settings: {
-			vnext: [ {
-				address: n.server,
-				port: n.port,
-				users: [ {
-					id: n.id,
-					encryption: p_or(n.params.encryption, 'none'),
-					flow: p_or(n.params.flow, ''),
-					level: 0
-				} ]
-			} ]
-		},
-		streamSettings: stream_settings(n)
-	};
+	return uniq(cleaned(items, clean, what));
 }
 
 // ---- nodes ----------------------------------------------------------------
-let all = read_nodes();
-let nodes = [];
-for (let n in all)
-	if (n.scheme == 'vless')
-		push(nodes, n);
-
+let nodes = usable_nodes();
 if (!length(nodes)) {
-	warn('mirax: no usable VLESS nodes in ' + NODES_FILE + '\n');
+	warn('mirax: no usable nodes in ' + NODES_FILE + '\n');
 	exit(1);
 }
 
-let wanted = opt('main', 'active_node', '');
-let active = nodes[0];
-for (let n in nodes)
-	if (n.tag == wanted)
-		active = n;
+let active = find_node(nodes, opt('main', 'active_node', '')) ?? nodes[0];
 
 // ---- routing --------------------------------------------------------------
 let catalog = { sets: [] };
@@ -254,8 +83,8 @@ for (let s in catalog.sets)
 	known[s.name] = true;
 
 let geosites = [];
-if (readfile(GEOSITE)) {
-	for (let name in list('routing', 'community')) {
+if (file_size(GEOSITE_FILE)) {
+	for (let name in active_entries(uci.get('mirax', 'routing', 'community'))) {
 		if (!known[name]) {
 			warn('mirax: unknown list "' + name + '", skipped\n');
 			continue;
@@ -263,19 +92,18 @@ if (readfile(GEOSITE)) {
 		push(geosites, 'geosite:' + name);
 	}
 } else {
-	warn('mirax: ' + GEOSITE + ' is missing, community lists are not applied\n');
+	warn('mirax: ' + GEOSITE_FILE + ' is missing, community lists are not applied\n');
 }
 
-let domains = [];
-for (let d in merged('routing', 'domain'))
-	push(domains, 'domain:' + d);
+let domains = map(merged('domain', clean_domain, 'domain'), d => 'domain:' + d);
 
 let rules = [];
 
 if (opt('main', 'dns_hijack', '1') == '1')
 	push(rules, { type: 'field', inboundTag: [ 'dns-in' ], outboundTag: TAG_DNS });
 
-let excludes = list('routing', 'exclude_subnet');
+let excludes = cleaned(active_entries(uci.get('mirax', 'routing', 'exclude_subnet')),
+                       clean_subnet, 'subnet');
 if (length(excludes))
 	push(rules, { type: 'field', ip: excludes, outboundTag: TAG_DIRECT });
 
@@ -285,7 +113,7 @@ if (length(geosites))
 if (length(domains))
 	push(rules, { type: 'field', domain: domains, outboundTag: TAG_PROXY });
 
-let subnets = merged('routing', 'subnet');
+let subnets = merged('subnet', clean_subnet, 'subnet');
 if (length(subnets))
 	push(rules, { type: 'field', ip: subnets, outboundTag: TAG_PROXY });
 
@@ -337,14 +165,21 @@ if (opt('main', 'dns_hijack', '1') == '1')
 // Order matters: Xray sends traffic that matched no rule to the FIRST
 // outbound, and unmatched traffic must stay direct.
 let outbounds = [
-	{ tag: TAG_DIRECT, protocol: 'freedom', settings: { domainStrategy: 'UseIP' } },
+	{ tag: TAG_DIRECT, protocol: 'freedom',
+	  streamSettings: { sockopt: { domainStrategy: 'UseIP' } } },
 	to_outbound(active, TAG_PROXY),
 	{ tag: TAG_BLOCK, protocol: 'blackhole', settings: { response: { type: 'none' } } },
 	{ tag: TAG_DNS, protocol: 'dns' }
 ];
 
 let config = {
-	log: { loglevel: opt('main', 'log_level', 'warning') },
+	// The access log is separate from loglevel and on by default: a line per
+	// connection, on a router straight into RAM, and a browsing history of
+	// the whole household on top. Only when asked for.
+	log: {
+		loglevel: opt('main', 'log_level', 'warning'),
+		access: opt('main', 'access_log', '0') == '1' ? '' : 'none'
+	},
 
 	// This geosite.dat carries only the community lists, so no geosite:
 	// reference may appear here - not even "private".

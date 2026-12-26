@@ -1,0 +1,14 @@
+#!/bin/sh
+# A network restart takes our policy route and the portal's address with it.
+# The watchdog would notice within half a minute; this makes it immediate.
+
+[ "$ACTION" = "ifup" ] || exit 0
+case "$INTERFACE" in
+	lan|loopback) ;;
+	*) exit 0 ;;
+esac
+
+# At boot the service is not there yet and does all of this itself; when it was
+# stopped or disabled, starting the VPN is not up to this script.
+/etc/init.d/mirax running 2>/dev/null || exit 0
+/usr/bin/mirax check >/dev/null 2>&1 </dev/null &

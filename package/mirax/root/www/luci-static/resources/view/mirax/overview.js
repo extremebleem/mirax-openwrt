@@ -3,30 +3,45 @@
 'require ui';
 'require dom';
 'require poll';
-'require mirax.actions as actions';
+'require mirax.actions as mirax';
 
-var call = actions.call;
+var call = mirax.call;
 
 // A measurement older than this is shown but no longer counts as known, so
 // reopening the page later re-tests instead of trusting a stale number.
 var PING_TTL = 30 * 60;
 
-function fmtTime(ts) {
-	return ts ? new Date(ts * 1000).toLocaleString() : '—';
+function plural(n, one, few, many) {
+	var d = n % 10, h = n % 100;
+	return n + ' ' + ((d == 1 && h != 11) ? one
+	                : (d >= 2 && d <= 4 && (h < 12 || h > 14)) ? few : many);
 }
 
-function pingBadge(entry) {
-	if (!entry)
-		return actions.badge(_('не замерено'), '');
+function duration(s) {
+	if (s < 60)    return _('меньше минуты');
+	if (s < 3600)  return Math.floor(s / 60) + ' мин';
+	if (s < 86400) return Math.floor(s / 3600) + ' ч ' + Math.floor(s % 3600 / 60) + ' мин';
+	return plural(Math.floor(s / 86400), 'день', 'дня', 'дней') + ' ' + Math.floor(s % 86400 / 3600) + ' ч';
+}
 
-	if (entry.ms == null)
-		return actions.badge(_('нет ответа'), actions.BAD, fmtTime(entry.at));
+function when(ts) {
+	if (!ts)
+		return _('никогда');
+	var d = new Date(ts * 1000), today = new Date();
+	var time = d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+	return (d.toDateString() == today.toDateString())
+		? _('сегодня в ') + time
+		: d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' }) + _(' в ') + time;
+}
 
-	var cls = entry.ms < 300 ? actions.GOOD
-	        : entry.ms < 800 ? actions.WARN
-	        : actions.BAD;
-
-	return actions.badge(entry.ms + ' ms', cls, _('замерено') + ': ' + fmtTime(entry.at));
+// Replace the content only when it would differ: a redraw every few seconds
+// otherwise takes away focus, text selection and an opened list.
+function draw(box, key, fn) {
+	key = JSON.stringify(key);
+	if (box.mxKey === key)
+		return;
+	box.mxKey = key;
+	dom.content(box, fn());
 }
 
 return view.extend({
@@ -34,288 +49,297 @@ return view.extend({
 		return Promise.all([ call.status(), call.nodes() ]);
 	},
 
-	// ---- subscriptions -----------------------------------------------------
-
-	promptImport: function() {
-		var self = this;
-		var name = E('input', { 'type': 'text', 'class': 'cbi-input-text',
-		                        'placeholder': _('Название'), 'style': 'width:100%' });
-		var url  = E('input', { 'type': 'text', 'class': 'cbi-input-text',
-		                        'placeholder': 'https://provider.example/abcdef',
-		                        'style': 'width:100%' });
-
-		ui.showModal(_('Импорт подписки'), [
-			E('p', {}, _('Ссылка на подписку в обычном формате — тот же адрес, ' +
-			             'что вы вставляете в Happ или v2rayNG.')),
-			E('div', { 'class': 'cbi-value' }, [
-				E('label', { 'class': 'cbi-value-title' }, _('Название')),
-				E('div', { 'class': 'cbi-value-field' }, name)
-			]),
-			E('div', { 'class': 'cbi-value' }, [
-				E('label', { 'class': 'cbi-value-title' }, _('Ссылка')),
-				E('div', { 'class': 'cbi-value-field' }, url)
-			]),
-			E('div', { 'class': 'right' }, [
-				E('button', { 'class': 'cbi-button', 'click': ui.hideModal }, _('Отмена')),
-				' ',
-				E('button', {
-					'class': 'cbi-button cbi-button-positive',
-					'click': ui.createHandlerFn(this, function() {
-						var u = url.value.trim();
-						if (!u) {
-							ui.addNotification(null, E('p', _('Укажите ссылку')), 'warning');
-							return;
-						}
-						ui.hideModal();
-						return actions.task(_('Импорт подписки'), function() {
-							return call.subAdd(name.value.trim() || _('Подписка'), u);
-						}).then(function() {
-							return actions.task(_('Загрузка нод'), call.update);
-						}).then(function() {
-							return self.refresh();
-						}).catch(function() {});
-					})
-				}, _('Импортировать'))
-			])
-		]);
-	},
-
-	renderSubs: function(st) {
-		var self = this;
-		var subs = st.subs || [];
-
-		if (!subs.length)
-			return E('div', { 'class': 'cbi-section' }, [
-				E('p', {}, _('Подписок пока нет.')),
-				E('button', {
-					'class': 'cbi-button cbi-button-positive',
-					'click': ui.createHandlerFn(this, function() { return self.promptImport(); })
-				}, _('Импортировать подписку'))
-			]);
-
-		var select = E('select', { 'class': 'cbi-input-select', 'style': 'min-width:16em' },
-			subs.map(function(s) {
-				return E('option', {
-					'value': s.id,
-					'selected': s.active ? '' : null
-				}, s.name + ' (' + s.nodes + ' ' + _('нод') + ')');
-			}));
-
-		return E('div', {
-			'style': 'display:flex;flex-wrap:wrap;gap:.5em;align-items:center'
-		}, [
-			E('label', { 'style': 'margin-right:.3em' }, _('Подписка:')),
-			select,
-			E('button', {
-				'class': 'cbi-button cbi-button-action',
-				'click': ui.createHandlerFn(this, function() {
-					var id = select.value;
-					if (subs.filter(function(s) { return s.id == id && s.active; }).length)
-						return;
-					return actions.task(_('Смена подписки'), function() {
-						return call.subUse(id);
-					}).then(function() { return self.refresh(); }).catch(function() {});
-				})
-			}, _('Переключиться')),
-			E('button', {
-				'class': 'cbi-button cbi-button-positive',
-				'click': ui.createHandlerFn(this, function() { return self.promptImport(); })
-			}, _('Импортировать')),
-			E('button', {
-				'class': 'cbi-button cbi-button-remove',
-				'click': ui.createHandlerFn(this, function() {
-					var id = select.value;
-					if (!confirm(_('Удалить подписку «%s»?').format(
-							subs.filter(function(s) { return s.id == id; })[0].name)))
-						return;
-					return actions.task(_('Удаление подписки'), function() {
-						return call.subDel(id);
-					}).then(function() { return self.refresh(); }).catch(function() {});
-				})
-			}, _('Удалить'))
-		]);
-	},
-
 	// ---- status ------------------------------------------------------------
 
-	renderStatus: function(st) {
-		var xrayOk = (st.xray || '').indexOf('running') === 0;
+	renderHero: function(st, ping) {
+		var s = mirax.summary(st), up = (s.cls == 'mx-ok');
+		var line = [];
 
-		var rows = [
-			[ _('Состояние'),    st.enabled ? actions.badge(_('включён'), actions.GOOD)
-			                                : actions.badge(_('выключен'), actions.WARN) ],
-			[ _('Xray'),         actions.badge(st.xray || '—', xrayOk ? actions.GOOD : actions.BAD) ],
-			[ _('Прозрачный прокси'), actions.badge(st.steering || '—',
-			                          st.steering == 'active' ? actions.GOOD : actions.BAD) ],
-			[ _('Активная нода'), E('strong', {}, st.active_node || '—') ],
-			[ _('Ноды'),         (st.node_count || 0) + '' ],
-			[ _('Списки'),       st.geosite
-			                       ? actions.badge(Math.round(st.geosite / 1024) + ' КБ', actions.GOOD)
-			                       : actions.badge(_('не загружены'), actions.WARN) ]
+		if (up) {
+			line.push(st.active_node || '—');
+			if (ping && ping.ms != null)
+				line.push(ping.ms + ' мс');
+			line.push(_('работает ') + duration(Math.max(0, st.now - st.engine.since)));
+		}
+
+		var stats = [];
+		if (st.engine)
+			stats.push([ _('Память Xray'), st.engine.memory + ' МБ' +
+				(st.engine.limit ? _(', предел ') + st.engine.limit + ' МБ' : '') ]);
+		stats.push([ _('Свободно на роутере'), st.memory_free + ' МБ' ]);
+		stats.push([ _('Списки сайтов'), st.geosite.size
+			? _('обновлены ') + when(st.geosite.time) : _('ещё не загружены') ]);
+		if (st.restarts.count)
+			stats.push([ _('Сбои с момента загрузки'),
+				st.restarts.count + _(', последний ') + when(st.restarts.last) ]);
+
+		this.hero.className = 'mx-card mx-hero ' + s.cls;
+		return [
+			E('div', { 'class': 'mx-row' }, [
+				E('div', { 'class': 'mx-grow' }, [
+					E('div', { 'class': 'mx-title' }, [ E('span', { 'class': 'mx-dot' }), s.text ]),
+					E('div', { 'class': 'mx-dim' }, up ? line.join(' · ') : s.hint)
+				]),
+				mirax.powerButton(st, L.bind(this.refresh, this))
+			]),
+			E('dl', { 'class': 'mx-stats' }, stats.map(function(r) {
+				return E('div', {}, [ E('dt', {}, r[0]), E('dd', {}, r[1]) ]);
+			}))
 		];
-
-		return E('table', { 'class': 'table' }, rows.map(function(r) {
-			return E('tr', { 'class': 'tr' }, [
-				E('td', { 'class': 'td left', 'width': '33%' }, r[0]),
-				E('td', { 'class': 'td left' }, r[1])
-			]);
-		}));
 	},
 
-	// ---- nodes as cards ----------------------------------------------------
+	// ---- nodes -------------------------------------------------------------
 
-	renderCard: function(n, active, pings) {
+	renderNode: function(n, data) {
 		var self = this;
-		var isActive = (n.tag === active);
-		var entry = pings ? pings[n.tag] : null;
+		var active = (n.tag === data.active), entry = data.pings[n.tag];
+		var ping = '', cls = '';
 
-		var border = isActive ? 'var(--primary, #5bc0de)'
-		           : n.supported ? 'var(--border-color-medium, #444)'
-		           : 'var(--border-color-low, #333)';
+		if (entry && entry.ms != null) {
+			ping = entry.ms + ' мс';
+			cls = entry.ms < 700 ? 'mx-ok' : entry.ms < 1500 ? 'mx-warn' : 'mx-bad';
+		}
+		else if (entry) {
+			ping = _('нет ответа');
+			cls = 'mx-bad';
+		}
 
-		var head = E('div', {
-			'style': 'display:flex;justify-content:space-between;align-items:flex-start;gap:.5em'
+		return E('button', {
+			'type': 'button',
+			'class': 'mx-node',
+			'aria-pressed': active ? 'true' : 'false',
+			'disabled': active ? '' : null,
+			'title': n.server + ':' + n.port + (entry ? '\n' + _('Замерено ') + when(entry.at) : ''),
+			'click': function() {
+				return mirax.run('switch', n.tag).then(function() { return self.refresh(); });
+			}
 		}, [
-			E('strong', { 'style': 'word-break:break-word' }, n.tag),
-			pingBadge(entry)
+			E('span', { 'class': 'mx-name' }, [
+				E('b', {}, n.tag),
+				E('span', { 'class': 'mx-dim mx-small' }, active ? _('Используется сейчас') :
+					n.type + ' · ' + n.transport + (n.security != 'none' ? ' · ' + n.security : ''))
+			]),
+			E('span', { 'class': 'mx-ping ' + cls }, ping)
 		]);
-
-		var meta = E('div', { 'style': 'opacity:.75;font-size:90%;margin:.4em 0' }, [
-			E('div', {}, n.type + (n.security && n.security != 'none' ? ' / ' + n.security : '')),
-			E('div', {}, n.server ? (n.server + ':' + n.server_port) : '—')
-		]);
-
-		var foot;
-
-		if (!n.supported) {
-			foot = E('div', { 'style': 'margin-top:.5em' },
-				actions.badge(_('недоступна: ') + (n.reason || _('причина неизвестна')),
-				              actions.WARN));
-		}
-		else {
-			foot = E('div', { 'style': 'display:flex;gap:.4em;margin-top:.5em' }, [
-				E('button', {
-					'class': 'cbi-button cbi-button-neutral',
-					'click': ui.createHandlerFn(this, function() {
-						return call.ping(n.tag).then(function() { return self.refresh(); });
-					})
-				}, _('Замерить')),
-				E('button', {
-					'class': 'cbi-button ' + (isActive ? 'cbi-button-positive' : 'cbi-button-action'),
-					'disabled': isActive || null,
-					'click': ui.createHandlerFn(this, function() {
-						return actions.task(_('Переключение ноды'), function() {
-							return call.switchTo(n.tag);
-						}).then(function() { return self.refresh(); }).catch(function() {});
-					})
-				}, isActive ? _('Активна') : _('Выбрать'))
-			]);
-		}
-
-		return E('div', {
-			'style': 'flex:1 1 20em;min-width:18em;border:1px solid ' + border + ';' +
-			         'border-radius:6px;padding:.75em;' +
-			         (n.supported ? '' : 'opacity:.6;') +
-			         (isActive ? 'box-shadow:0 0 0 1px ' + border + ' inset;' : '')
-		}, [ head, meta, foot ]);
 	},
 
 	renderNodes: function(data) {
 		var self = this;
-		var nodes = data.nodes || [];
+		var good = data.nodes.filter(function(n) { return n.supported; });
+		var bad  = data.nodes.filter(function(n) { return !n.supported; });
 
-		if (!nodes.length)
-			return E('p', {}, _('Список нод пуст — импортируйте подписку или обновите её.'));
+		if (!data.nodes.length)
+			return E('p', { 'class': 'mx-dim' }, _('Ноды появятся после добавления подписки.'));
 
-		return E('div', {
-			'style': 'display:flex;flex-wrap:wrap;gap:.75em'
-		}, nodes.map(function(n) {
-			return self.renderCard(n, data.active, data.pings);
+		// Fastest first; unmeasured after those, silent ones last. The order in
+		// the subscription breaks ties, so the list does not jump around.
+		function rank(n) {
+			var e = data.pings[n.tag];
+			return !e ? 1e6 : e.ms == null ? 1e7 : e.ms;
+		}
+		good = good.map(function(n, i) { return [ rank(n), i, n ]; })
+			.sort(function(a, b) { return a[0] - b[0] || a[1] - b[1]; })
+			.map(function(x) { return x[2]; });
+
+		return [
+			E('div', { 'class': 'mx-nodes' }, good.map(function(n) { return self.renderNode(n, data); })),
+			bad.length ? E('details', {}, [
+				E('summary', {}, _('Не поддерживаются: ') + bad.length),
+				E('ul', { 'class': 'mx-list mx-small' }, bad.map(function(n) {
+					return E('li', {}, [ E('span', { 'class': 'mx-grow' }, n.tag),
+					                     E('span', { 'class': 'mx-dim' }, n.reason) ]);
+				}))
+			]) : ''
+		];
+	},
+
+	// ---- subscriptions -----------------------------------------------------
+
+	promptImport: function() {
+		var self = this;
+		var name = E('input', { 'id': 'mx-sub-name', 'type': 'text', 'class': 'cbi-input-text',
+		                        'placeholder': _('Например, Домашняя'), 'style': 'width:100%' });
+		var url  = E('input', { 'id': 'mx-sub-url', 'type': 'url', 'class': 'cbi-input-text',
+		                        'placeholder': 'https://provider.example/abcdef', 'style': 'width:100%' });
+		var error = E('p', { 'class': 'alert-message warning', 'style': 'display:none' });
+
+		function submit() {
+			var u = url.value.trim();
+			if (!/^https?:\/\/[^\s\/]+/i.test(u)) {
+				error.textContent = _('Вставьте ссылку целиком, она начинается с https://');
+				error.style.display = '';
+				url.focus();
+				return;
+			}
+			ui.hideModal();
+			var host = u.replace(/^https?:\/\//i, '').replace(/[\/:?#].*$/, '');
+			return mirax.run('sub_import', name.value.trim() || host, u)
+				.then(function() { return self.refresh(); });
+		}
+
+		ui.showModal(_('Новая подписка'), [
+			E('p', {}, _('Вставьте ту же ссылку, что и в Happ или v2rayNG.')),
+			error,
+			E('p', {}, [ E('label', { 'for': 'mx-sub-url' }, _('Ссылка')), url ]),
+			E('p', {}, [ E('label', { 'for': 'mx-sub-name' }, _('Название, необязательно')), name ]),
+			E('div', { 'class': 'right' }, [
+				E('button', { 'type': 'button', 'class': 'cbi-button', 'click': ui.hideModal }, _('Отмена')),
+				' ',
+				E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-positive', 'click': submit },
+				  _('Добавить'))
+			])
+		]);
+		[ url, name ].forEach(function(el) {
+			el.addEventListener('keydown', function(ev) { if (ev.key == 'Enter') submit(); });
+		});
+		url.focus();
+	},
+
+	confirmDelete: function(s, last) {
+		var self = this;
+		ui.showModal(_('Удалить подписку «%s»?').format(s.name), [
+			E('p', {}, !s.active ? _('Её ноды пропадут из роутера. На работу VPN это не повлияет.')
+				: last ? _('Это единственная подписка: VPN остановится, трафик пойдёт напрямую.')
+				: _('Она используется сейчас. Роутер переключится на другую подписку.')),
+			E('div', { 'class': 'right' }, [
+				E('button', { 'type': 'button', 'class': 'cbi-button', 'click': ui.hideModal }, _('Отмена')),
+				' ',
+				E('button', {
+					'type': 'button', 'class': 'cbi-button cbi-button-negative',
+					'click': function() {
+						ui.hideModal();
+						return mirax.run('sub_del', s.id).then(function() { return self.refresh(); });
+					}
+				}, _('Удалить'))
+			])
+		]);
+	},
+
+	renderSubs: function(subs) {
+		var self = this;
+
+		if (!subs.length)
+			return E('p', { 'class': 'mx-dim' },
+				_('Подписок пока нет. Добавьте ссылку от провайдера, и роутер сам загрузит ноды и списки.'));
+
+		return E('ul', { 'class': 'mx-list' }, subs.map(function(s) {
+			return E('li', {}, [
+				E('div', { 'class': 'mx-grow' }, [
+					E('b', {}, s.name),
+					s.active ? E('span', { 'class': 'mx-tag' }, _('используется')) : '',
+					E('div', { 'class': 'mx-dim mx-small' },
+						s.fetched ? plural(s.nodes, 'нода', 'ноды', 'нод') + _(', обновлена ') + when(s.fetched)
+						          : _('ещё не загружалась'))
+				]),
+				s.active ? '' : E('button', {
+					'type': 'button', 'class': 'cbi-button cbi-button-action',
+					'click': ui.createHandlerFn(self, function() {
+						return mirax.run('sub_use', s.id).then(function() { return self.refresh(); });
+					})
+				}, _('Использовать')),
+				E('button', {
+					'type': 'button', 'class': 'cbi-button',
+					'aria-label': _('Удалить подписку ') + s.name,
+					'click': function() { self.confirmDelete(s, subs.length == 1); }
+				}, _('Удалить'))
+			]);
 		}));
 	},
 
 	// ---- plumbing ----------------------------------------------------------
 
-	// Measure anything that has never been measured, or whose result went
-	// stale, and do it once per page rather than on every refresh.
+	// Measure what was never measured or went stale, once per page view.
 	autoMeasure: function(data) {
-		if (this.measureRequested || data.measuring)
+		if (this.measured || data.measuring)
 			return;
+		this.measured = true;
 
 		var now = Date.now() / 1000;
-		var pings = data.pings || {};
+		if (data.nodes.some(function(n) {
+			var e = data.pings[n.tag];
+			return n.supported && (!e || now - (e.at || 0) > PING_TTL);
+		}))
+			return this.measure();
+	},
 
-		var pending = (data.nodes || []).filter(function(n) {
-			if (!n.supported)
-				return false;
-			var e = pings[n.tag];
-			return !e || (now - (e.at || 0)) > PING_TTL;
+	measure: function() {
+		var self = this;
+		return call.pingAll().then(function() {
+			window.setTimeout(function() { self.refresh(); }, 1500);
 		});
+	},
 
-		if (!pending.length)
-			return;
+	update: function(st, data) {
+		var self = this;
+		data.pings = data.pings || {};
 
-		this.measureRequested = true;
-		return call.pingAll();
+		// The uptime counts minutes, so the clock alone does not force a redraw.
+		var shown = Object.assign({}, st, { now: Math.floor(st.now / 60), job: null });
+		draw(this.hero, [ shown, data.pings[data.active] ], function() {
+			return self.renderHero(st, data.pings[data.active]);
+		});
+		draw(this.nodesBox, [ data.nodes, data.active, data.pings ], function() {
+			return self.renderNodes(data);
+		});
+		draw(this.subsBox, st.subs, function() { return self.renderSubs(st.subs); });
+
+		this.pingButton.disabled = data.measuring || !data.nodes.length;
+		this.pingButton.textContent = data.measuring ? _('Замеряю…') : _('Замерить задержку');
+		this.updateButton.disabled = !st.subs.length;
 	},
 
 	refresh: function() {
 		var self = this;
-		return Promise.all([ call.status(), call.nodes() ]).then(function(data) {
-			dom.content(self.subsBox,   self.renderSubs(data[0]));
-			dom.content(self.statusBox, self.renderStatus(data[0]));
-			dom.content(self.nodesBox,  self.renderNodes(data[1]));
-			dom.content(self.measureNote, data[1].measuring
-				? E('em', { 'class': 'spinning' }, _('идёт замер нод...'))
-				: '');
-			self.autoMeasure(data[1]);
+		return Promise.all([ call.status(), call.nodes() ]).then(function(res) {
+			self.update(res[0], res[1]);
 		});
 	},
 
-	render: function(data) {
+	render: function(res) {
 		var self = this;
 
-		this.measureRequested = false;
-		this.subsBox      = E('div', {}, this.renderSubs(data[0]));
-		this.statusBox    = E('div', {}, this.renderStatus(data[0]));
-		this.nodesBox     = E('div', {}, this.renderNodes(data[1]));
-		this.measureNote  = E('span', { 'style': 'margin-left:.75em' }, '');
+		this.hero     = E('div', { 'class': 'mx-card mx-hero' });
+		this.nodesBox = E('div');
+		this.subsBox  = E('div');
 
-		this.autoMeasure(data[1]);
+		this.pingButton = E('button', {
+			'type': 'button', 'class': 'cbi-button', 'click': function() {
+				self.pingButton.disabled = true;
+				self.pingButton.textContent = _('Замеряю…');
+				return self.measure();
+			}
+		});
+		this.updateButton = E('button', {
+			'type': 'button', 'class': 'cbi-button',
+			'click': ui.createHandlerFn(this, function() {
+				return mirax.run('update').then(function() { return self.refresh(); });
+			})
+		}, _('Обновить'));
 
+		this.update(res[0], res[1]);
+		this.autoMeasure(res[1]);
 		poll.add(function() { return self.refresh(); }, 5);
 
-		return E([], [
-			E('h2', {}, _('Mirax')),
-			E('p', { 'class': 'cbi-section-descr' },
-				_('Управление Xray поверх подписки. Трафик из списков идёт через VPN, ' +
-				  'остальной — напрямую, где его обрабатывает zapret2.')),
-
-			actions.bar(function() { return self.refresh(); }),
-
-			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, _('Подписки')),
-				this.subsBox
-			]),
-
-			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, _('Состояние')),
-				this.statusBox
-			]),
-
-			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, [
-					_('Ноды'),
-					E('button', {
-						'class': 'cbi-button cbi-button-neutral',
-						'style': 'margin-left:1em;font-weight:normal',
-						'click': ui.createHandlerFn(this, function() {
-							return call.pingAll().then(function() { return self.refresh(); });
-						})
-					}, _('Замерить все')),
-					this.measureNote
+		return mirax.wrap([
+			E('h2', {}, 'Mirax'),
+			this.hero,
+			mirax.jobStrip(res[0].job),
+			E('div', { 'class': 'mx-card' }, [
+				E('div', { 'class': 'mx-row mx-head' }, [
+					E('h3', { 'class': 'mx-grow' }, _('Ноды')), this.pingButton
 				]),
 				this.nodesBox
+			]),
+			E('div', { 'class': 'mx-card' }, [
+				E('div', { 'class': 'mx-row mx-head' }, [
+					E('h3', { 'class': 'mx-grow' }, _('Подписки')),
+					this.updateButton,
+					E('button', {
+						'type': 'button', 'class': 'cbi-button cbi-button-positive',
+						'click': function() { self.promptImport(); }
+					}, _('Добавить'))
+				]),
+				this.subsBox
 			])
 		]);
 	},

@@ -50,7 +50,11 @@ _mirax_decode() {
 		import { readfile, writefile } from "fs";
 		let raw = readfile(ARGV[0]);
 		if (!raw) exit(1);
-		let s = replace(trim(raw), /[\r\n]/g, "");
+		let s = replace(raw, /[ \t\r\n]/g, "");
+		// Both the URL-safe alphabet and missing padding are common.
+		s = replace(replace(s, /-/g, "+"), /_/g, "/");
+		s = replace(s, /=+$/, "");
+		while (length(s) % 4) s += "=";
 		let out = b64dec(s);
 		if (!out) exit(1);
 		writefile(ARGV[1], out);
@@ -90,27 +94,32 @@ mirax_fetch_subscription() {
 	os_ver="$(. /etc/openwrt_release; echo "$DISTRIB_RELEASE")"
 	model="$(cat /tmp/sysinfo/model 2>/dev/null || echo 'OpenWrt Router')"
 
-	mirax_log "downloading '$(mirax_sub_name "$id")' (hwid $hwid)"
+	mirax_log "downloading '$(mirax_sub_name "$id")'"
 
-	if ! curl -fsSL -m 45 \
+	# These two hold credentials.
+	touch "$dec"; chmod 600 "$tmp" "$dec"
+
+	if ! curl -fsSL --connect-timeout 15 -m 45 --max-filesize 4194304 \
 		-H "User-Agent: $(mirax_get main user_agent v2rayNG/1.8.0)" \
 		-H "x-hwid: $hwid" \
 		-H "x-device-os: OpenWRT" \
 		-H "x-ver-os: $os_ver" \
 		-H "x-device-model: $model" \
 		-o "$tmp" "$url"; then
-		rm -f "$tmp"
+		rm -f "$tmp" "$dec"
 		mirax_die "subscription download failed"
 	fi
 
-	[ -s "$tmp" ] || { rm -f "$tmp"; mirax_die "provider returned an empty response"; }
+	[ -s "$tmp" ] || { rm -f "$tmp" "$dec"; mirax_die "provider returned an empty response"; }
 
 	if ! _mirax_decode "$tmp" "$dec"; then
 		rm -f "$tmp" "$dec"
 		mirax_die "subscription payload is neither a URI list nor base64"
 	fi
 
-	count="$(grep -cE '^vless://' "$dec" 2>/dev/null)"
+	# Counted by the parser everything else uses: a line that merely starts
+	# like a link must not push out a list that works.
+	count="$(ucode -e 'import { usable_nodes } from "mirax"; print(length(usable_nodes(ARGV[0])));' -- "$dec")"
 	[ "${count:-0}" -gt 0 ] || {
 		rm -f "$tmp" "$dec"
 		mirax_die "no VLESS nodes in the subscription (Xray cannot use hysteria2)"

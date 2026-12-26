@@ -13,65 +13,24 @@ PROBE_URL='http://cp.cloudflare.com/generate_204'
 PING_CACHE='/tmp/mirax/pings.json'
 PING_LOCK='/tmp/mirax/pings.running'
 
-# $1 node tag (empty = active). Echoes milliseconds, or nothing on failure.
-mirax_probe_node() {
-	local tag="$1" port ms
-
-	port="$(mirax_get main bootstrap_port 1603)"
-
-	mirax_bootstrap_start "$tag" >/dev/null 2>&1 || return 1
-
+# $1 socks user of the running tunnel. Echoes milliseconds, or fails.
+_mirax_probe() {
+	local ms
 	# curl prints the elapsed time even when the request fails, so the exit
 	# code - not the output - decides whether this is a real measurement.
-	if ms="$(curl -sf -o /dev/null -m 15 --socks5-hostname "127.0.0.1:$port" \
-		-w '%{time_total}' "$PROBE_URL" 2>/dev/null)"; then
-		:
-	else
-		mirax_bootstrap_stop
-		return 1
-	fi
-
-	mirax_bootstrap_stop
-
-	[ -n "$ms" ] || return 1
-
-	# curl reports seconds with decimals; report whole milliseconds.
+	ms="$(curl -sf -o /dev/null -m 10 -x "$(mirax_bootstrap_url "$1")" \
+		-w '%{time_total}' "$PROBE_URL" 2>/dev/null)" || return 1
 	echo "$ms" | awk '{ printf "%d", $1 * 1000 }'
 }
 
-# Node details: "<tag>\t<server>\t<port>", one VLESS node per line.
+# Node details: "<tag>\t<server>\t<port>", one usable node per line.
 mirax_node_table() {
 	[ -s "$MIRAX_NODES" ] || return 1
 	ucode -e '
-		import { readfile } from "fs";
-
-		function urldecode(s) {
-			let out = "";
-			for (let i = 0; i < length(s); i++) {
-				let c = substr(s, i, 1);
-				if (c == "%" && i + 2 < length(s)) {
-					let v = 0, bad = 0;
-					for (let k = 1; k <= 2; k++) {
-						let d = ord(s, i + k);
-						if (d >= 48 && d <= 57) v = v * 16 + d - 48;
-						else if (d >= 97 && d <= 102) v = v * 16 + d - 87;
-						else if (d >= 65 && d <= 70) v = v * 16 + d - 55;
-						else bad = 1;
-					}
-					if (!bad) { out += chr(v); i += 2; continue; }
-				}
-				out += c;
-			}
-			return out;
-		}
-
-		let raw = readfile(ARGV[0]);
-		for (let line in split(raw, "\n")) {
-			line = trim(line);
-			let m = match(line, /^vless:\/\/[^@]+@([^:\/?#]+):([0-9]+)[^#]*#(.*)$/);
-			if (m) printf("%s\t%s\t%s\n", urldecode(m[3]), m[1], m[2]);
-		}
-	' -- "$MIRAX_NODES"
+		import { usable_nodes } from "mirax";
+		for (let n in usable_nodes())
+			printf("%s\t%s\t%d\n", n.tag, n.server, n.port);
+	'
 }
 
 # Just the tags.
@@ -106,34 +65,46 @@ mirax_ping_cache_put() {
 	' -- "$PING_CACHE" "$1" "${2:-}"
 }
 
-mirax_ping_running() {
-	[ -f "$PING_LOCK" ] || return 1
-	# A stale lock from a killed run should not block the UI forever.
-	[ "$(( $(date +%s) - $(date -r "$PING_LOCK" +%s 2>/dev/null || echo 0) ))" -lt 180 ]
-}
-
 # Measure one node and remember the result.
 mirax_ping_one() {
-	local tag="$1" ms
-	ms="$(mirax_probe_node "$tag")" || ms=''
+	local tag="$1" ms=''
+	mirax_bootstrap_start "$tag" 30 || return 1
+	ms="$(_mirax_probe n0)" || ms=''
+	mirax_bootstrap_stop
 	mirax_ping_cache_put "$tag" "$ms"
 	[ -n "$ms" ] && echo "$ms"
 }
 
-# Measure every node, one at a time: each probe needs the bootstrap port.
+# Measure every node through a single tunnel, three at a time: one process
+# instead of one per node, and seconds instead of a minute.
 mirax_ping_all() {
-	local tag ms
+	local tab user tag n=0 pids='' avail dir=/tmp/mirax/pings.d
 
-	mirax_ping_running && { mirax_log "a measurement run is already in progress"; return 0; }
+	avail="$(mirax_mem_available)"
+	[ "${avail:-999}" -ge 40 ] || {
+		mirax_err "only ${avail}MB of memory free - not starting a second engine to measure nodes"
+		return 1
+	}
 
-	mkdir -p /tmp/mirax
+	mirax_bootstrap_start --all 1 || return 1
 	touch "$PING_LOCK"
+	rm -rf "$dir"; mkdir -p "$dir"
 
-	mirax_node_tags | while read -r tag; do
-		[ -n "$tag" ] || continue
-		ms="$(mirax_ping_one "$tag")"
-		mirax_log "ping $tag: ${ms:-unreachable}"
-	done
+	tab="$(printf '\t')"
+	while IFS="$tab" read -r user tag; do
+		( _mirax_probe "$user" > "$dir/$user" ) </dev/null 2>/dev/null 8>&- 9>&- &
+		pids="$pids $!"
+		n=$((n + 1))
+		# By pid: a bare `wait` would also wait for the tunnel itself.
+		[ $((n % 3)) = 0 ] && { wait $pids; pids=''; }
+	done < "$BOOTSTRAP_MAP"
+	[ -n "$pids" ] && wait $pids
 
-	rm -f "$PING_LOCK"
+	while IFS="$tab" read -r user tag; do
+		mirax_ping_cache_put "$tag" "$(cat "$dir/$user" 2>/dev/null)"
+	done < "$BOOTSTRAP_MAP"
+
+	mirax_log "measured $n node(s), $(find "$dir" -type f -size +0 | wc -l) answered"
+	mirax_bootstrap_stop
+	rm -rf "$dir" "$PING_LOCK"
 }

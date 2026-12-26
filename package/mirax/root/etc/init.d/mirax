@@ -1,11 +1,11 @@
 #!/bin/sh /etc/rc.common
 
-# procd for start/stop and boot ordering. Note that a reload trigger on the
-# mirax package is deliberately absent: procd only registers triggers for a
-# service that owns at least one instance, and this one supervises nothing -
-# it drives xray itself. Declaring a trigger here would look like the config
-# reloads itself when it does not, so the UI commits and rebuilds explicitly
-# instead.
+# What procd supervises is `mirax watch`, not xray itself: during a handover
+# two engines overlap on different ports, which procd has no notion of. The
+# watchdog puts the VPN up, notices when the engine dies and starts it again.
+#
+# There is no reload trigger on the mirax package on purpose: the UI commits
+# and rebuilds explicitly and shows how that went.
 USE_PROCD=1
 START=96
 STOP=10
@@ -15,16 +15,14 @@ extra_command 'update' 'Fetch the subscription, then apply'
 extra_command 'status' 'Show current state'
 
 start_service() {
-	# The config pages are useful even with the VPN off - that is where
-	# people fix the list that broke it.
-	/usr/bin/mirax portal start
+	# Set when the CLI only wants its watchdog back; what is wanted otherwise
+	# is not for this script to change then.
+	[ -n "$MIRAX_ENSURE" ] || rm -f /var/run/mirax/stopped /var/run/mirax/portal.stopped
 
-	[ "$(uci -q get mirax.main.enabled)" = "1" ] || {
-		echo "mirax is disabled (the portal is up)"
-		return 0
-	}
-
-	/usr/bin/mirax start
+	procd_open_instance watch
+	procd_set_param command /usr/bin/mirax watch
+	procd_set_param respawn 60 5 0
+	procd_close_instance
 }
 
 stop_service() {

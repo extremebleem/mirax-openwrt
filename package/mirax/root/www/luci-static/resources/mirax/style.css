@@ -1,0 +1,74 @@
+/* Mirax. Colours come from the LuCI theme where it defines them, so light and
+   dark both work; only the status colours are our own. */
+.mirax {
+	--mx-line: var(--border-color-medium, rgba(128,128,128,.35));
+	--mx-soft: var(--background-color-low, rgba(128,128,128,.08));
+	--mx-text-2: var(--text-color-medium, #777);
+	--mx-ok: #1f9d61; --mx-warn: #c98a12; --mx-bad: #d2463c;
+	--mx-accent: var(--primary-color-high, #2b7de0);
+	--mx-r: 10px;
+	line-height: 1.45;
+}
+.mirax *, .mirax *::before { box-sizing: border-box }
+.mirax h2 { margin: 0 0 .75rem }
+.mirax .mx-card h3 { margin: 0; padding: 0; border: 0; font-size: 1.1rem; line-height: 1.3 }
+.mirax .mx-card { border: 1px solid var(--mx-line); border-radius: var(--mx-r); padding: 1rem 1.1rem; margin: 0 0 1rem }
+.mirax .mx-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem }
+.mirax .mx-grow { flex: 1 1 12rem; min-width: 0 }
+.mirax .mx-dim { color: var(--mx-text-2) }
+.mirax .mx-small { font-size: .92em }
+.mirax .mx-head { margin-bottom: .8rem }
+.mirax .cbi-button { margin: 0 }
+
+/* status */
+.mirax .mx-hero { border-left: 4px solid var(--mx-state, var(--mx-line)) }
+.mirax .mx-title { font-size: 1.35rem; font-weight: 600; line-height: 1.25; overflow-wrap: anywhere }
+.mirax .mx-ok { --mx-state: var(--mx-ok) }
+.mirax .mx-warn { --mx-state: var(--mx-warn) }
+.mirax .mx-bad { --mx-state: var(--mx-bad) }
+.mirax .mx-dot { display: inline-block; width: .65em; height: .65em; margin-right: .5em; border-radius: 50%; background: var(--mx-state, var(--mx-line)); vertical-align: .05em }
+.mirax .mx-power { min-width: 9.5rem; min-height: 2.6rem; font-weight: 600 }
+.mirax .mx-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr)); gap: .75rem 1.25rem; margin: 1rem 0 0; padding-top: .9rem; border-top: 1px solid var(--mx-line) }
+.mirax .mx-stats dt { font-weight: 400; font-size: .92em; color: var(--mx-text-2); margin: 0 }
+.mirax .mx-stats dd { margin: 0; font-variant-numeric: tabular-nums }
+
+/* running action */
+.mirax .mx-job { display: none; border-left: 4px solid var(--mx-state, var(--mx-accent)) }
+.mirax .mx-job.mx-on { display: block }
+.mirax .mx-job pre { margin: .6rem 0 0; padding: .6rem .7rem; max-height: 14rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8125rem; background: var(--mx-soft); border: 0; border-radius: 6px }
+
+/* nodes */
+.mirax .mx-nodes { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr)); gap: .6rem }
+.mirax button.mx-node { display: flex; align-items: center; gap: .75rem; width: 100%; height: auto; min-height: 3.6rem; margin: 0; padding: .6rem .8rem; text-align: left; white-space: normal; font: inherit; line-height: 1.35; color: inherit; text-shadow: none; text-transform: none; background: transparent; border: 1px solid var(--mx-line); border-radius: 8px; box-shadow: none; cursor: pointer }
+.mirax button.mx-node:hover:not(:disabled) { border-color: var(--mx-accent); background: var(--mx-soft) }
+.mirax button.mx-node:focus-visible { outline: 2px solid var(--mx-accent); outline-offset: 1px }
+.mirax button.mx-node:disabled { opacity: 1; cursor: default }
+.mirax button.mx-node[aria-pressed=true] { border-color: var(--mx-ok); box-shadow: inset 0 0 0 1px var(--mx-ok) }
+.mirax .mx-name { flex: 1; min-width: 0; overflow-wrap: anywhere }
+.mirax .mx-name b { display: block; font-weight: 600 }
+.mirax .mx-ping { flex: none; font-variant-numeric: tabular-nums; font-weight: 600; color: var(--mx-state, var(--mx-text-2)) }
+.mirax details > summary { cursor: pointer; margin-top: .9rem; color: var(--mx-text-2) }
+.mirax .mx-list { list-style: none; margin: .5rem 0 0; padding: 0 }
+.mirax .mx-list li { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .75rem; margin: 0; padding: .6rem 0; color: inherit; line-height: inherit; border-top: 1px solid var(--mx-line) }
+.mirax .mx-list:first-of-type li:first-child { border-top: 0 }
+.mirax .mx-tag { display: inline-block; margin-left: .5em; padding: .05em .55em; border-radius: 99px; font-size: .8125rem; color: #fff; background: var(--mx-ok) }
+
+/* LuCI forms: a list's name is an identifier, not a headline */
+.mirax .cbi-section-node h3, .mirax .cbi-section > h3 { text-transform: none }
+
+/* the ready-made lists: two dozen checkboxes, in columns */
+.mirax [data-name=community] .cbi-value-field > div { columns: 14rem; column-gap: 1.5rem }
+.mirax [data-name=community] .cbi-checkbox { display: flex; gap: .4em; align-items: center; padding: .3em 0; break-inside: avoid; cursor: pointer }
+.mirax [data-name=community] br { display: none }
+
+/* log */
+.mirax .mx-log { margin: 0; padding: .7rem .8rem; height: 58vh; overflow: auto; border: 0; border-radius: 8px; background: var(--mx-soft); font: .8125rem/1.55 ui-monospace, Menlo, Consolas, monospace }
+.mirax .mx-log div { white-space: pre-wrap; overflow-wrap: anywhere }
+.mirax .mx-log time { color: var(--mx-text-2); margin-right: .75em }
+.mirax .mx-log .mx-bad { color: var(--mx-bad) }
+.mirax .mx-log .mx-warn { color: var(--mx-warn) }
+
+@media (max-width: 480px) {
+	.mirax .mx-power { width: 100% }
+	.mirax .mx-card { padding: .85rem }
+}

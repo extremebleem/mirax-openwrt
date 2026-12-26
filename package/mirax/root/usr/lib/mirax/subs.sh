@@ -49,17 +49,25 @@ _mirax_sub_id_for() {
 	[ -n "$base" ] || base='sub'
 
 	id="$base"
-	while mirax_sub_exists "$id"; do
+	# Any section, not only a subscription: one called "Main" or "Routing"
+	# would otherwise take over the settings, and deleting it would delete them.
+	while [ -n "$(uci -q get "mirax.$id")" ]; do
 		n=$((n + 1))
 		id="${base}_$n"
 	done
 	echo "$id"
 }
 
-mirax_sub_add() {
+mirax_sub_add() { mirax_uci_locked _mirax_sub_add "$@"; }
+_mirax_sub_add() {
 	local name="$1" url="$2" id
 
 	[ -n "$url" ] || { mirax_err "usage: mirax sub add <name> <url>"; return 1; }
+	case "$url" in
+		http://*|https://*) ;;
+		*) mirax_err "the subscription address has to start with http:// or https://"; return 1 ;;
+	esac
+	name="$(printf '%s' "$name" | tr '\n\r\t' '   ')"
 	[ -n "$name" ] || name='subscription'
 
 	id="$(_mirax_sub_id_for "$name")"
@@ -74,7 +82,8 @@ mirax_sub_add() {
 	echo "$id"
 }
 
-mirax_sub_del() {
+mirax_sub_del() { mirax_uci_locked _mirax_sub_del "$@"; }
+_mirax_sub_del() {
 	local id="$1"
 	mirax_sub_exists "$id" || { mirax_err "no such subscription: $id"; return 1; }
 
@@ -88,7 +97,8 @@ mirax_sub_del() {
 }
 
 # Point the engine at a subscription that was already fetched.
-mirax_sub_use() {
+mirax_sub_use() { mirax_uci_locked _mirax_sub_use "$@"; }
+_mirax_sub_use() {
 	local id="$1" cache
 	mirax_sub_exists "$id" || { mirax_err "no such subscription: $id"; return 1; }
 
@@ -99,7 +109,7 @@ mirax_sub_use() {
 
 	cache="$(mirax_sub_cache "$id")"
 	if [ -s "$cache" ]; then
-		cp "$cache" "$MIRAX_NODES"
+		(umask 077; cp "$cache" "$MIRAX_NODES")
 		mirax_log "switched to subscription '$(mirax_sub_name "$id")'"
 		return 0
 	fi
@@ -113,9 +123,9 @@ mirax_subs_list() {
 	active="$(mirax_sub_active 2>/dev/null)"
 
 	for id in $(mirax_sub_ids); do
-		count="$(grep -c '^vless://' "$(mirax_sub_cache "$id")" 2>/dev/null || echo 0)"
+		count="$(grep -c '^vless://' "$(mirax_sub_cache "$id")" 2>/dev/null)"
 		printf '%s %-20s %-4s %s\n' \
 			"$([ "$id" = "$active" ] && echo '*' || echo ' ')" \
-			"$id" "$count" "$(mirax_sub_name "$id")"
+			"$id" "${count:-0}" "$(mirax_sub_name "$id")"
 	done
 }

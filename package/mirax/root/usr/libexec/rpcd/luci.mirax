@@ -1,13 +1,29 @@
 #!/usr/bin/ucode
 // rpcd backend for luci-app-mirax.
+//
+// The overview polls this every few seconds, so whatever it shows is read
+// straight from files; anything that changes something goes through
+// /usr/bin/mirax, detached, because rpcd cuts a call off after 30 seconds
+// and the browser after 20.
 'use strict';
 
 import { popen, readfile, stat, stdin } from 'fs';
+import { cursor } from 'uci';
+import { CATALOG_FILE, GEOSITE_FILE, NODES_FILE, read_nodes, unsupported_reason } from 'mirax';
 
-const MIRAX   = '/usr/bin/mirax';
-const NODES   = '/etc/mirax/nodes.txt';
-const CATALOG = '/usr/share/mirax/catalog.json';
-const GEOSITE = '/etc/mirax/assets/geosite.dat';
+const MIRAX     = '/usr/bin/mirax';
+const JOB_STATE = '/tmp/mirax/job';
+const JOB_LOG   = '/tmp/mirax/job.log';
+const PINGS     = '/tmp/mirax/pings.json';
+const PINGING   = '/tmp/mirax/pings.running';
+
+let uci = cursor();
+uci.load('mirax');
+
+function opt(name, fallback) {
+	let v = uci.get('mirax', 'main', name);
+	return (v == null || v == '') ? fallback : v;
+}
 
 function sh(cmd) {
 	let proc = popen(cmd + ' 2>&1');
@@ -19,256 +35,231 @@ function sh(cmd) {
 }
 
 function quote(s) {
-	return "'" + replace('' + s, "'", "'\\''") + "'";
+	return "'" + replace('' + s, /'/g, "'\\''") + "'";
+}
+
+function read_line(path) {
+	return trim(readfile(path) ?? '');
 }
 
 function read_json(path, fallback) {
-	let raw = readfile(path);
-	if (!raw)
-		return fallback;
-	try { return json(raw); } catch (e) { return fallback; }
+	try { return json(readfile(path)) ?? fallback; } catch (e) { return fallback; }
 }
 
-function uci_get(section, option) {
-	let r = sh(sprintf('uci -q get mirax.%s.%s', section, option));
-	return (r.code == 0) ? r.output : '';
+// A measurement that was killed must not leave the page waiting forever.
+function measuring() {
+	let s = stat(PINGING);
+	return !!s && (time() - s.mtime) < 120;
 }
 
-function hexval(c) {
-	if (c >= 48 && c <= 57)  return c - 48;
-	if (c >= 97 && c <= 102) return c - 87;
-	if (c >= 65 && c <= 70)  return c - 55;
-	return -1;
+function proc_kb(pid, field) {
+	let m = match(readfile('/proc/' + pid + '/status') ?? '', regexp(field + ':[ \t]+([0-9]+)'));
+	return m ? +m[1] : 0;
 }
 
-function urldecode(s) {
-	let out = '';
-	for (let i = 0; i < length(s); i++) {
-		let c = substr(s, i, 1);
-		if (c == '%' && i + 2 < length(s)) {
-			let hi = hexval(ord(s, i + 1)), lo = hexval(ord(s, i + 2));
-			if (hi >= 0 && lo >= 0) { out += chr(hi * 16 + lo); i += 2; continue; }
-		}
-		out += c;
-	}
-	return out;
+function mem_mb(field) {
+	let m = match(readfile('/proc/meminfo') ?? '', regexp(field + ':[ \t]+([0-9]+)'));
+	return m ? int(+m[1] / 1024) : 0;
 }
 
-// Why a node cannot be offered, or null when it can.
-function unsupported_reason(scheme) {
-	switch (scheme) {
-	case 'vless':
+// The running engine, or null.
+function engine() {
+	let slot = read_line('/var/run/mirax/slot');
+	if (slot != 'b')
+		slot = 'a';
+
+	let pid = read_line('/var/run/mirax-xray-' + slot + '.pid');
+	if (!match(pid, /^[0-9]+$/) ||
+	    index(readfile('/proc/' + pid + '/cmdline') ?? '', 'xray-' + slot + '.json') < 0)
 		return null;
-	case 'hy2':
-	case 'hysteria':
-	case 'hysteria2':
-		return 'Xray не поддерживает hysteria2';
-	case 'vmess':
-	case 'trojan':
-	case 'ss':
-		return 'протокол ' + scheme + ' пока не реализован в Mirax';
-	default:
-		return 'неизвестный протокол ' + scheme;
-	}
-}
 
-// Every node from the subscription, including the ones Xray cannot use:
-// hiding them just makes the list look mysteriously short.
-function cached_nodes() {
-	let raw = readfile(NODES);
-	if (!raw)
-		return [];
-
-	let out = [];
-	for (let line in split(raw, '\n')) {
-		line = trim(line);
-		if (line == '')
-			continue;
-
-		let m = match(line, /^([a-z0-9]+):\/\/[^@]*@?([^:\/?#]+):([0-9]+)([^#]*)(#(.*))?$/);
-		if (!m) {
-			push(out, { tag: substr(line, 0, 40), type: '?', security: 'none',
-			            server: '', server_port: 0, supported: false,
-			            reason: 'строка не разобрана' });
-			continue;
-		}
-
-		let params = m[4] ? m[4] : '';
-		let sec = match(params, /security=([a-z]+)/);
-		let reason = unsupported_reason(m[1]);
-
-		push(out, {
-			tag:         m[6] ? urldecode(m[6]) : (m[2] + ':' + m[3]),
-			type:        m[1],
-			security:    sec ? sec[1] : 'none',
-			server:      m[2],
-			server_port: +m[3],
-			supported:   reason == null,
-			reason:      reason
-		});
-	}
-	return out;
+	// NUL-separated, and a regular expression stops at the first NUL.
+	let env = readfile('/proc/' + pid + '/environ') ?? '';
+	let at = index(env, 'GOMEMLIMIT=');
+	let limit = (at >= 0) ? match(substr(env, at, 24), /^GOMEMLIMIT=([0-9]+)MiB/) : null;
+	return {
+		since:  stat('/proc/' + pid)?.mtime ?? 0,
+		memory: int(proc_kb(pid, 'VmRSS') / 1024),
+		limit:  limit ? +limit[1] : 0
+	};
 }
 
 function subscriptions() {
-	let r = sh('/usr/bin/mirax subs');
-	let out = [];
-	for (let line in split(r.output, '\n')) {
-		let m = match(line, /^(\*| ) ([^ ]+) +([0-9]+) +(.*)$/);
-		if (m)
-			push(out, { id: m[2], nodes: +m[3], name: trim(m[4]), active: m[1] == '*' });
-	}
+	let out = [], active = opt('active_sub', '');
+
+	uci.foreach('mirax', 'subscription', function(s) {
+		let cache = '/etc/mirax/subs/' + s['.name'] + '.txt';
+		push(out, {
+			id:      s['.name'],
+			name:    s.name || s['.name'],
+			nodes:   length(filter(read_nodes(cache), n => unsupported_reason(n) == null)),
+			fetched: stat(cache)?.mtime ?? 0,
+			active:  s['.name'] == active
+		});
+	});
+
+	// Same fallback as the shell side: with none chosen, the first counts.
+	if (length(out) && !length(filter(out, s => s.active)))
+		out[0].active = true;
+
 	return out;
 }
+
+function job() {
+	let f = split(read_line(JOB_STATE), ' ');
+	if (length(f) < 4)
+		return null;
+
+	let done = length(f) >= 6;
+	// Pid 0: asked for, but the process has not reported in yet.
+	let alive = (f[2] == '0') ? (time() - +f[3]) < 5 : !!stat('/proc/' + f[2]);
+
+	// A page wants progress and the reason of a failure, not a transcript.
+	let lines = filter(split(trim(readfile(JOB_LOG) ?? ''), '\n'), l => trim(l) != '');
+
+	return {
+		id:      f[0],
+		action:  f[1],
+		started: +f[3],
+		running: !done && alive,
+		success: done && +f[5] == 0,
+		output:  map(slice(lines, -12), l => replace(l, /^\[[0-9: -]+\] /, ''))
+	};
+}
+
+// What the page may start, and how many arguments each takes.
+const ACTIONS = {
+	apply:      { argc: 0, cmd: 'apply' },
+	update:     { argc: 0, cmd: 'update' },
+	enable:     { argc: 0, cmd: 'enable' },
+	disable:    { argc: 0, cmd: 'disable' },
+	restart:    { argc: 0, cmd: 'restart' },
+	'switch':   { argc: 1, cmd: 'switch' },
+	sub_import: { argc: 2, cmd: 'sub import' },
+	sub_use:    { argc: 1, cmd: 'sub use' },
+	sub_del:    { argc: 1, cmd: 'sub del' }
+};
 
 const handlers = {
 
 	status: function() {
-		let st = sh(MIRAX + ' status');
-		let info = {};
-		for (let line in split(st.output, '\n')) {
-			let m = match(line, /^([a-z -]+):\s+(.*)$/);
-			if (m)
-				info[replace(trim(m[1]), /[ -]/g, '_')] = trim(m[2]);
-		}
-
-		let s = stat(NODES);
-		let g = stat(GEOSITE);
+		let eng = engine();
+		let restarts = split(read_line('/var/run/mirax/restarts'), '\n');
+		restarts = filter(restarts, l => l != '');
 
 		return {
-			enabled:      uci_get('main', 'enabled') == '1',
-			xray:         info.xray ?? 'unknown',
-			steering:     info.proxy ?? 'unknown',
-			active_node:  uci_get('main', 'active_node'),
-			node_count:   length(cached_nodes()),
-			subs:         subscriptions(),
-			fetched:      s ? s.mtime : 0,
-			geosite:      g ? g.size : 0,
-			subscription: uci_get('main', 'subscription_url') != ''
+			enabled:     opt('enabled', '0') == '1',
+			stopped:     !!stat('/var/run/mirax/stopped'),
+			installed:   !!stat('/usr/bin/xray'),
+			engine:      eng,
+			steering:    sh('nft list table inet mirax >/dev/null').code == 0,
+			restarts:    { count: length(restarts), last: length(restarts) ? +restarts[-1] : 0 },
+			memory_free: mem_mb('MemAvailable'),
+			active_node: opt('active_node', ''),
+			subs:        subscriptions(),
+			geosite:     { size: stat(GEOSITE_FILE)?.size ?? 0, time: stat(GEOSITE_FILE)?.mtime ?? 0 },
+			now:         time(),
+			job:         job()
 		};
 	},
 
 	nodes: function() {
 		return {
-			nodes:  cached_nodes(),
-			active: uci_get('main', 'active_node'),
-			pings:  read_json('/tmp/mirax/pings.json', {}),
-			measuring: !!stat('/tmp/mirax/pings.running')
+			nodes: map(read_nodes(), function(n) {
+				let reason = unsupported_reason(n);
+				return {
+					tag:       n.tag,
+					type:      n.scheme,
+					transport: n.params.type || 'tcp',
+					security:  n.params.security || 'none',
+					server:    n.server,
+					port:      n.port,
+					supported: reason == null,
+					reason:    reason
+				};
+			}),
+			active:    opt('active_node', ''),
+			pings:     read_json(PINGS, {}),
+			measuring: measuring()
 		};
 	},
 
-	subs: function() {
-		return { subs: subscriptions() };
-	},
-
-	sub_add: function(req) {
-		if (!req.args?.url)
-			return { success: false, output: 'no url given' };
-		let r = sh(sprintf('/usr/bin/mirax sub add %s %s',
-		                   quote(req.args.name ?? 'subscription'), quote(req.args.url)));
-		return { success: r.code == 0, output: r.output };
-	},
-
-	sub_use: function(req) {
-		if (!req.args?.id)
-			return { success: false, output: 'no id given' };
-		let r = sh('/usr/bin/mirax sub use ' + quote(req.args.id));
-		return { success: r.code == 0, output: r.output };
-	},
-
-	sub_del: function(req) {
-		if (!req.args?.id)
-			return { success: false, output: 'no id given' };
-		let r = sh('/usr/bin/mirax sub del ' + quote(req.args.id));
-		return { success: r.code == 0, output: r.output };
-	},
-
-	// Measuring every node takes seconds per node, so it runs detached and
-	// the page polls `nodes` for results as they land.
-	ping_all: function() {
-		sh('(/usr/bin/mirax ping-all >/dev/null 2>&1 &) >/dev/null 2>&1');
-		return { success: true, started: true };
-	},
-
 	catalog: function() {
-		return read_json(CATALOG, { base_url: '', sets: [] });
+		return read_json(CATALOG_FILE, { base_url: '', sets: [] });
 	},
 
-	switch_node: function(req) {
-		if (!req.args?.node)
-			return { success: false, output: 'no node given' };
-		let r = sh(MIRAX + ' switch ' + quote(req.args.node));
-		return { success: r.code == 0, output: r.output };
+	job: function() {
+		return { job: job() };
 	},
 
-	ping: function(req) {
-		if (!req.args?.node)
-			return { success: false, output: 'no node given' };
-		let r = sh(MIRAX + ' ping ' + quote(req.args.node));
-		let m = match(r.output, /([0-9]+) ms/);
-		return { success: r.code == 0, delay: m ? +m[1] : null, output: r.output };
+	run: function(args) {
+		let action = ACTIONS[args.action];
+		if (!action)
+			return { success: false, output: 'неизвестное действие' };
+
+		let argv = args.args ?? [];
+		if (type(argv) != 'array' || length(argv) != action.argc)
+			return { success: false, output: 'неверные параметры' };
+
+		let current = job();
+		if (current?.running)
+			return { success: false, busy: true, output: 'Подождите, предыдущее действие ещё выполняется' };
+
+		let id = sprintf('%d-%d', time(), clock()[1] % 100000);
+		// Written here already, so that the first poll finds it.
+		sh(sprintf('mkdir -p /tmp/mirax; : > %s; echo "%s %s 0 %d" > %s; ' +
+		           'setsid %s job %s %s %s </dev/null >/dev/null 2>&1 &',
+		           JOB_LOG, id, args.action, time(), JOB_STATE,
+		           MIRAX, id, action.cmd, join(' ', map(argv, quote))));
+		return { success: true, id: id };
 	},
 
-	// LuCI stages form edits into /tmp/.uci; its own Save & Apply is what
-	// commits them. Committing here, together with the rebuild, makes the
-	// page deterministic: procd's reload trigger does not register for a
-	// service with no instances, so nothing else is guaranteed to notice.
-	save_apply: function() {
-		let c = sh('uci commit mirax');
-		if (c.code != 0)
-			return { success: false, output: c.output };
-
-		let r = sh(MIRAX + ' apply');
-		return { success: r.code == 0, output: r.output };
+	// Seconds for all nodes together, so it runs detached as well; the page
+	// polls `nodes` while `measuring` is set.
+	ping_all: function() {
+		if (!measuring())
+			sh('setsid ' + MIRAX + ' ping-all </dev/null >/dev/null 2>&1 &');
+		return { success: true };
 	},
 
-	update: function() { let r = sh(MIRAX + ' update'); return { success: r.code == 0, output: r.output }; },
-	apply:  function() { let r = sh(MIRAX + ' apply');  return { success: r.code == 0, output: r.output }; },
-	start:  function() { let r = sh(MIRAX + ' start');  return { success: r.code == 0, output: r.output }; },
-	stop:   function() { let r = sh(MIRAX + ' stop');   return { success: r.code == 0, output: r.output }; },
+	ping: function(args) {
+		if (!args.node)
+			return { success: false };
+		return { success: sh(MIRAX + ' ping ' + quote(args.node)).code == 0 };
+	},
 
 	logs: function() {
-		let r = sh('logread -e mirax | tail -40; echo; echo "--- xray ---"; ' + MIRAX + ' log');
-		return { log: r.output };
+		return {
+			mirax: sh('logread -e "mirax: " | tail -n 150').output,
+			xray:  sh(MIRAX + ' log').output
+		};
 	}
 };
 
 const signatures = {
-	status:      {},
-	nodes:       {},
-	catalog:     {},
-	subs:        {},
-	sub_add:     { name: 'str', url: 'str' },
-	sub_use:     { id: 'str' },
-	sub_del:     { id: 'str' },
-	ping_all:    {},
-	save_apply:  {},
-	switch_node: { node: 'str' },
-	ping:        { node: 'str' },
-	update:      {},
-	apply:       {},
-	start:       {},
-	stop:        {},
-	logs:        {}
+	status:   {},
+	nodes:    {},
+	catalog:  {},
+	job:      {},
+	run:      { action: 'str', args: [] },
+	ping_all: {},
+	ping:     { node: 'str' },
+	logs:     {}
 };
 
 if (ARGV[0] == 'list') {
 	printf('%.J\n', signatures);
 }
 else if (ARGV[0] == 'call') {
-	let name = ARGV[1];
-	let fn = handlers[name];
+	let fn = handlers[ARGV[1]];
 
 	if (!fn) {
 		printf('%.J\n', { error: 'method not found' });
 		exit(1);
 	}
 
-	let input = stdin.read('all') || '';
 	let args = {};
-	if (trim(input) != '') {
-		try { args = json(input); } catch (e) { args = {}; }
-	}
+	try { args = json(stdin.read('all')); } catch (e) {}
 
-	printf('%.J\n', fn({ args: args }) ?? {});
+	printf('%.J\n', fn(type(args) == 'object' ? args : {}) ?? {});
 }

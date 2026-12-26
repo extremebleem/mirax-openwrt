@@ -1,363 +1,283 @@
 #!/usr/bin/env bash
-# Install the package into the OpenWrt test container and exercise it.
-# The container has no real LAN, so this checks generation, syntax and the
-# tunnel itself - not live traffic steering.
+# End-to-end test: the package on a real OpenWrt userland (procd, ubus, rpcd,
+# LuCI, dnsmasq), a LAN client whose traffic is actually steered, and a VLESS
+# server for it to go through. Needs Docker, no provider and no internet.
+#
+#   ./scripts/container-test.sh          run everything, about three minutes
+#   KEEP=1 ./scripts/container-test.sh   leave the containers up afterwards
+#                                        (./scripts/ct 'mirax status')
 set -uo pipefail
+cd "$(dirname "$0")/.."
 
-CT=owrt
-IMAGE=owrt-mirax:base
-# No steering in here, so no handover: generation always lands in slot a,
-# and the checks below name that file directly - they run inside the
-# container, where a variable from this script would not exist.
-LIVE=ok            # set to "refused" when the provider turns the fetch down
-XRAY_LOCAL=/tmp/claude-0/-home--git-lucy-signbox/e97ab430-6788-4597-a76b-1d79b7d336fb/scratchpad/xnew/xray
+BASE=owrt-mirax:base
+R=mirax-test
+WORK="$(mktemp -d)"
 fail=0
 
-# The daemon does not survive between sessions here; bring it and the
-# container back up rather than failing every check with a socket error.
-ensure_container() {
-	if ! docker info >/dev/null 2>&1; then
-		echo "==> starting dockerd"
-		setsid dockerd --iptables=false --ip6tables=false >/var/log/dockerd.log 2>&1 &
-		for _ in $(seq 1 30); do
-			docker info >/dev/null 2>&1 && break
-			sleep 1
-		done
-	fi
-
-	docker info >/dev/null 2>&1 || { echo "dockerd will not start; see /var/log/dockerd.log" >&2; exit 1; }
-
-	if ! docker ps --format '{{.Names}}' | grep -qx "$CT"; then
-		echo "==> starting container $CT"
-		docker start "$CT" >/dev/null 2>&1 || \
-			docker run -d --name "$CT" --network host --privileged \
-				-v "$PWD":/work "$IMAGE" tail -f /dev/null >/dev/null
-	fi
-
-	docker exec "$CT" sh -c 'mkdir -p /var/lock /var/run /tmp/mirax' >/dev/null 2>&1
-
-	# Current Xray, the whole point of this rewrite: the feed's 25.1.30
-	# cannot complete REALITY, so the tests would prove nothing with it.
-	if ! docker exec "$CT" sh -c '/usr/bin/xray version 2>/dev/null | head -1 | grep -qE "Xray 2[6-9]"'; then
-		echo "==> installing current xray into the container"
-		if [ -x "$XRAY_LOCAL" ]; then
-			docker cp "$XRAY_LOCAL" "$CT:/usr/bin/xray" >/dev/null
-		else
-			docker exec "$CT" sh -c '
-				set -e
-				opkg list-installed 2>/dev/null | grep -q "^unzip " || opkg install unzip >/dev/null 2>&1 || true
-				tag=$(curl -fsSL https://api.github.com/repos/XTLS/Xray-core/releases/latest \
-					| sed -n "s/.*\"tag_name\": *\"\([^\"]*\)\".*/\1/p" | head -1)
-				curl -fsSL -o /tmp/xray.zip \
-					"https://github.com/XTLS/Xray-core/releases/download/$tag/Xray-linux-64.zip"
-				unzip -o -j /tmp/xray.zip xray -d /usr/bin >/dev/null
-				rm -f /tmp/xray.zip
-			' || { echo "could not install xray into the container" >&2; exit 1; }
-		fi
-		docker exec "$CT" chmod +x /usr/bin/xray
-	fi
+cleanup() {
+	rm -rf "$WORK"
+	[ -n "${KEEP:-}" ] && return
+	docker rm -f $R $R-cli $R-wan >/dev/null 2>&1
+	docker network rm $R-lan $R-wan >/dev/null 2>&1
 }
-
-ensure_container
+trap cleanup EXIT
 
 say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
-ok()   { printf '  \033[32mok\033[0m   %s\n' "$*"; }
-bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$*"; fail=$((fail + 1)); }
+ok()   { printf '  \033[32mok\033[0m   %s\n' "$1"; }
+bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | tail -8 | sed 's/^/       /'; fail=$((fail + 1)); }
 
-run()  { docker exec -i "$CT" sh -c "$*"; }
-try()  { if run "$1" >/tmp/ct.out 2>&1; then ok "$2"; else bad "$2"; sed 's/^/       /' /tmp/ct.out | tail -15; fi; }
+run()  { timeout 60 docker exec -i $R sh -c ". /tmp/lib.sh; $1" 2>&1; }
+try()  { local out; if out="$(run "$1")"; then ok "$2"; else bad "$2" "$out"; fi; }
+# What a device on the LAN gets for an address: the HTTP code, 000 for nothing.
+lan()  { timeout 8 docker exec $R-cli curl -s -m 5 -o /dev/null -w '%{http_code}' "http://$1/"; }
+sees() { local got; got="$(lan "$1")"; [ "$got" = "$2" ] && ok "$3" || bad "$3" "got $got, expected $2"; }
+served() { docker exec $R-wan grep -c accepted /tmp/access.log; }
 
-say "installing package files"
-run 'rm -rf /etc/mirax /etc/config/mirax; mkdir -p /var/lock /var/run /tmp/mirax'
-run 'cp -a /work/package/mirax/root/. /'
-ok "files copied"
-run '/usr/bin/xray version | head -1 | sed "s/^/  /"'
+# ---- setting up ----------------------------------------------------------------
 
-say "shell syntax"
-for f in /usr/bin/mirax /usr/lib/mirax/common.sh /usr/lib/mirax/subscription.sh \
-         /usr/lib/mirax/network.sh /usr/lib/mirax/rulesets.sh /usr/lib/mirax/probe.sh \
-         /etc/init.d/mirax /etc/hotplug.d/firewall/99-mirax; do
-	try "sh -n $f" "sh -n $(basename "$f")"
-done
-
-say "ucode syntax"
-try 'ucode -c -o /dev/null /usr/share/mirax/gen-config.uc'    "gen-config.uc compiles"
-try 'ucode -c -o /dev/null /usr/share/mirax/gen-bootstrap.uc' "gen-bootstrap.uc compiles"
-try 'ucode -c -o /dev/null /usr/libexec/rpcd/luci.mirax'      "luci.mirax compiles"
-
-say "subscriptions"
-SUB_URL="$(sed -n "s/^SUB_URL='\([^']*\)'.*/\1/p" router-snapshot/update-singbox.sh | head -1)"
-try "mirax sub add 'Test VPN' '$SUB_URL'" "adding a subscription"
-try 'mirax subs | grep -q "test_vpn"' "it is listed"
-run 'mirax sub use test_vpn' >/dev/null 2>&1
-
-# The provider answers 200 even when it refuses (device limit), so a failed
-# fetch must not stop the rest of the suite - fall back to the last known
-# good list captured from the router.
-if run '. /usr/lib/mirax/subscription.sh && mirax_fetch_subscription' >/tmp/ct.out 2>&1; then
-	ok "fetching and decoding the subscription"
-else
-	reason="$(sed -n 's/.*provider refused: //p' /tmp/ct.out | head -1)"
-	if [ -n "$reason" ] && [ -s router-snapshot/nodes.txt ]; then
-		printf '  \033[33mskip\033[0m %s\n' "live fetch refused (${reason%% (*}); using the saved list"
-		docker cp router-snapshot/nodes.txt "$CT:/etc/mirax/nodes.txt" >/dev/null
-		LIVE=refused
-	else
-		bad "fetching and decoding the subscription"
-		sed 's/^/       /' /tmp/ct.out | tail -5
-	fi
+if ! docker info >/dev/null 2>&1; then
+	echo "==> starting dockerd"
+	setsid dockerd --iptables=false --ip6tables=false >/var/log/dockerd.log 2>&1 </dev/null &
+	for _ in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 1; done
 fi
-run 'echo "  nodes: $(grep -c "^vless://" /etc/mirax/nodes.txt 2>/dev/null)"'
+docker info >/dev/null 2>&1 || { echo "dockerd will not start; see /var/log/dockerd.log" >&2; exit 1; }
+docker image inspect $BASE >/dev/null 2>&1 || {
+	echo "no image $BASE: openwrt/rootfs:x86-64-24.10.6 with luci, curl, jsonfilter, ucode-mod-uci, kmod-nft-tproxy" >&2
+	exit 1
+}
 
-say "a provider refusal never replaces a working list"
-run 'printf "%s\n" "vless://x@0.0.0.0:1?security=reality#Limit%20of%20devices%20reached" > /tmp/refusal.txt'
-try '. /usr/lib/mirax/subscription.sh && [ "$(mirax_refusal_message /tmp/refusal.txt)" = "Limit of devices reached" ]' \
-	"a 0.0.0.0 placeholder is recognised as a refusal"
-try '. /usr/lib/mirax/subscription.sh && [ -z "$(mirax_refusal_message /etc/mirax/nodes.txt)" ]' \
-	"a real node list is not"
-run 'mirax subs | sed "s/^/  /"'
-try "mirax sub add 'Second' '$SUB_URL' && mirax subs | grep -q second && mirax sub del second" \
-	"a second subscription can be added and removed"
+# Xray >= 26, from wherever there is one.
+if [ -x "${XRAY:-}" ]; then
+	cp "$XRAY" "$WORK/xray"
+elif ! docker run --rm --entrypoint sh $BASE -c 'xray version | grep -q "Xray 2[6-9]"' 2>/dev/null \
+     && ! docker cp owrt:/usr/bin/xray "$WORK/xray" >/dev/null 2>&1; then
+	echo "==> downloading xray"
+	curl -fsSL -o "$WORK/x.zip" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip \
+		&& python3 -I -c 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extract("xray", sys.argv[2])' "$WORK/x.zip" "$WORK" \
+		&& chmod +x "$WORK/xray" || { echo "no xray to test with; pass XRAY=/path/to/xray" >&2; exit 1; }
+fi
 
-say "rule lists (through the VPN)"
-run 'MIRAX_VERBOSE=1 mirax rulesets' 2>&1 | sed 's/^/  /' | tail -4
-try 'test -s /etc/mirax/assets/geosite.dat' "geosite.dat stored"
-run 'mirax lists'
+echo "==> starting the router, a LAN client and the outside world"
+docker rm -f $R $R-cli $R-wan >/dev/null 2>&1
+docker network create --internal $R-lan >/dev/null 2>&1
+docker network create --internal $R-wan >/dev/null 2>&1
+docker create --name $R --network $R-lan --cap-add NET_ADMIN --sysctl net.ipv4.ip_forward=1 $BASE /sbin/init >/dev/null
+docker network connect $R-wan $R
+docker cp -q package/mirax/root/. $R:/
+docker run -d --name $R-cli --network $R-lan --cap-add NET_ADMIN $BASE tail -f /dev/null >/dev/null
+docker run -d --name $R-wan --network $R-wan --cap-add NET_ADMIN $BASE tail -f /dev/null >/dev/null
+[ -f "$WORK/xray" ] && for c in $R $R-wan; do docker cp -q "$WORK/xray" $c:/usr/bin/xray; done
 
-say "config generation"
-try 'mirax generate' "mirax generate"
-try 'XRAY_LOCATION_ASSET=/etc/mirax/assets xray run -test -c /etc/mirax/xray-a.json' "xray accepts the generated config"
+cat > "$WORK/lib.sh" <<'X'
+export MIRAX_VERBOSE=1
+G=/usr/share/mirax/gen-config.uc
+rpc() { curl -s -m 30 http://192.168.1.1/ubus -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"call\",\"params\":[\"$1\",\"$2\",\"$3\",$4]}"; }
+login() { SID="$(rpc 00000000000000000000000000000000 session login '{"username":"root","password":""}' | jsonfilter -e '@.result[1].ubus_rpc_session')"; }
+# Run an action the way the panel does and wait for its outcome.
+job() {
+	rpc "$SID" luci.mirax run "$1" | grep -q '"success":true' || return 2
+	local i=0 out
+	while [ $i -lt 40 ]; do
+		out="$(rpc "$SID" luci.mirax job '{}')"
+		case "$out" in *'"running":true'*) ;; *'"success":true'*) return 0 ;; *) echo "$out"; return 1 ;; esac
+		sleep 1; i=$((i + 1))
+	done
+	return 3
+}
+page() { local h="$1"; shift; curl -s -m 8 -o /tmp/page -w '%{http_code}' -H "Host: $h.mirax.cfg" "$@" http://192.168.1.2/; }
+engine() { cat "/var/run/mirax-xray-$(cat /var/run/mirax/slot 2>/dev/null || echo a).pid"; }
+config() { echo "/etc/mirax/xray-$(cat /var/run/mirax/slot 2>/dev/null || echo a).json"; }
+engines() { ps w | grep -c '[x]ray run -c /etc/mirax/'; }
+X
+docker cp -q "$WORK/lib.sh" $R:/tmp/lib.sh
+docker cp -q scripts/test/router.sh $R:/tmp/router.sh
+docker cp -q scripts/test/wan.sh $R-wan:/tmp/wan.sh
+docker start $R >/dev/null
+docker exec $R-wan sh /tmp/wan.sh
+# A real, if small, geosite.dat (one list, one domain) and a fake one.
+python3 -I - "$WORK/geosite.dat" <<'X'
+import sys
+f = lambda n, b: bytes([n << 3 | 2, len(b)]) + b
+open(sys.argv[1], "wb").write(f(1, f(1, b"TELEGRAM") + f(2, bytes([8, 2]) + f(2, b"listed.example"))))
+X
+docker exec $R-wan mkdir -p /tmp/web/lists /tmp/web/junk
+docker cp -q "$WORK/geosite.dat" $R-wan:/tmp/web/lists/geosite.dat
+docker exec $R-wan sh -c 'echo "<html>blocked</html>" > /tmp/web/junk/geosite.dat; echo "vless://x" > /tmp/web/broken; echo "vless://00000000-0000-4000-8000-000000000000@10.99.0.1:443?security=reality&pbk=nonsense#Refused" > /tmp/web/rejected'
+docker exec $R-cli sh -c 'ip addr flush dev eth0; ip addr add 192.168.1.50/24 dev eth0
+	ip route add default via 192.168.1.1; echo nameserver 192.168.1.1 > /etc/resolv.conf'
+for _ in $(seq 1 20); do docker exec $R ubus list luci.mirax >/dev/null 2>&1 && break; sleep 1; done
+sleep 1
+docker exec $R sh /tmp/router.sh "$(docker inspect -f "{{(index .NetworkSettings.Networks \"$R-lan\").MacAddress}}" $R)" >/dev/null 2>&1
 
-say "generated config shape"
-run 'echo "  outbound order: $(jsonfilter -i /etc/mirax/xray-a.json -e "@.outbounds[*].tag" | tr "\n" " ")"'
-run 'echo "  inbounds:       $(jsonfilter -i /etc/mirax/xray-a.json -e "@.inbounds[*].tag" | tr "\n" " ")"'
-run 'echo "  routing rules:  $(jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].outboundTag" | tr "\n" " ")"'
-run 'echo "  active node:    $(uci -q get mirax.main.active_node)"'
+# ---- the code by itself ----------------------------------------------------------
 
-say "the engine actually runs through its lifecycle"
-# Generation alone was passing while the engine could not start at all, so
-# this drives start, apply and stop for real.
-run 'mirax generate >/dev/null 2>&1; mirax portal stop >/dev/null 2>&1' >/dev/null 2>&1
-try 'MIRAX_VERBOSE=1 sh -c ". /usr/lib/mirax/common.sh; . /usr/lib/mirax/network.sh; . /usr/lib/mirax/rulesets.sh; . /usr/lib/mirax/probe.sh; . /usr/lib/mirax/subs.sh; . /usr/lib/mirax/subscription.sh; . /usr/lib/mirax/profiles.sh; . /usr/lib/mirax/portal.sh; type xray_restart" >/dev/null 2>&1 || grep -q "^xray_restart()" /usr/bin/mirax' \
-	"every function the CLI calls is defined"
-try 'sh -c "set -e; . /usr/bin/mirax --source-only" 2>/dev/null; true' "the CLI parses"
+say "sources"
+try 'for f in /usr/bin/mirax /usr/lib/mirax/*.sh /etc/init.d/mirax /etc/hotplug.d/iface/95-mirax; do sh -n $f || exit 1; done' "shell scripts parse"
+try 'for f in /usr/share/mirax/*.uc /usr/share/mirax/portal/index.uc /usr/libexec/rpcd/luci.mirax; do ucode -c -o /dev/null $f || exit 1; done' "ucode compiles"
+try 'f=/tmp/network.sh.orig; grep -q "l4proto tcp socket transparent 1 meta mark" $f && grep -q "l4proto tcp socket transparent 1 return" $f && ! grep -q "udp } socket transparent" $f' \
+	"the socket shortcut matches TCP only"
 
-run 'pkill -f "xray run" >/dev/null 2>&1; rm -f /var/run/mirax-xray-*.pid; sleep 1' >/dev/null 2>&1
-try 'MIRAX_VERBOSE=1 mirax apply 2>&1 | grep -qE "xray\[.\] is running"' "apply starts the engine"
-try 'pidof xray >/dev/null' "and it is alive afterwards"
-run 'echo "  running: $(ps w | grep -c "[x]ray run") instance(s)"'
+say "share links and list entries"
+cat > "$WORK/unit.uc" <<'X'
+import * as m from 'mirax';
+let bad = 0;
+function is(got, want, what) { if (sprintf('%J', got) != sprintf('%J', want)) { printf('%s: got %J, want %J\n', what, got, want); bad++; } }
+let n = m.parse_uri('vless://id@h.example:443/?type=ws&path=%2Fa+b&host=x.example#A+B%20c');
+is(n.tag, 'A+B c', 'plus in a name'); is(n.params.path, '/a+b', 'plus in a path');
+is(m.to_outbound(n, 'x').streamSettings.wsSettings, { path: '/a+b', host: 'x.example' }, 'ws');
+n = m.parse_uri('vless://id@[2001:db8::1]:443?type=xhttp&path=/p&mode=stream-up#v6');
+is(n.server, '2001:db8::1', 'v6 host');
+is(m.to_outbound(n, 'x').streamSettings.xhttpSettings, { path: '/p', host: '', mode: 'stream-up' }, 'xhttp');
+is(m.parse_uri('vless://id@h:99999#x'), null, 'port range');
+for (let p in [ [ 'https://Example.com/a?b', 'example.com' ], [ '*.a.b', 'a.b' ], [ 'a.b:8080', 'a.b' ],
+                [ 'foo bar', null ], [ '1.2.3.4', null ], [ '-a.b', null ] ])
+	is(m.clean_domain(p[0]), p[1], p[0]);
+for (let p in [ [ '1.2.3.4', '1.2.3.4' ], [ '1.2.3.0/24', '1.2.3.0/24' ], [ '1.2.3.0/33', null ], [ '300.1.1.1', null ], [ 'fd00::/8', null ] ])
+	is(m.clean_subnet(p[0]), p[1], p[0]);
+is(m.active_entries([ '# x', 'a.b # note', '#c.d', ' e.f ' ]), [ 'a.b', 'e.f' ], 'comments');
+exit(bad);
+X
+docker cp -q "$WORK/unit.uc" $R:/tmp/unit.uc
+try 'ucode /tmp/unit.uc' "parsed the way people and providers write them"
 
-run 'uci add_list mirax.routing.domain="lifecycle.example"; uci commit mirax' >/dev/null 2>&1
-try 'before=$(cat /var/run/mirax-xray-a.pid 2>/dev/null); MIRAX_VERBOSE=1 mirax apply >/dev/null 2>&1; after=$(cat /var/run/mirax-xray-a.pid 2>/dev/null); [ -n "$after" ] && [ "$before" != "$after" ]' \
-	"a real change restarts it"
-try 'pidof xray >/dev/null' "and it is alive after that too"
-run 'uci -q del_list mirax.routing.domain="lifecycle.example"; uci commit mirax; mirax apply >/dev/null 2>&1' >/dev/null 2>&1
+# ---- the way a person uses it ----------------------------------------------------
 
-try 'mirax stop >/dev/null 2>&1; sleep 2; survivors=$(ps w | grep -c "[x]ray run"); [ "$survivors" = 0 ] || { echo "survived:"; ps w | grep "[x]ray run" | cut -c1-100; false; }' \
-	"stop leaves nothing running"
+say "first start from the panel"
+try 'login; job "{\"action\":\"sub_import\",\"args\":[\"Main\",\"http://10.99.0.101/good\"]}"' "a subscription imports (base64 without padding)"
+try '[ "$(uci get mirax.main)" = main ] && [ "$(uci get mirax.main_2)" = subscription ]' "one called Main does not take over the settings"
+try 'login; ! job "{\"action\":\"sub_import\",\"args\":[\"Bad\",\"http://10.99.0.101/refused\"]}" && ! uci -q get mirax.bad && grep -q "Limit of devices" /tmp/mirax/job.log' \
+	"a provider's refusal is reported and leaves nothing behind"
+try 'login; job "{\"action\":\"enable\",\"args\":[]}"' "the power button turns it on"
+try '. /usr/lib/mirax/network.sh; mirax_steering_complete' "rules, route and DNS are all in place"
+before="$(served)"
+sees site.example 200 "a site outside the lists opens"
+sees 203.0.113.9  200 "a listed address opens"
+[ "$(served)" -eq $((before + 1)) ] && ok "and only the listed one went through the tunnel" || bad "wrong traffic in the tunnel" "$before -> $(served)"
+try 'tr "\0" "\n" < /proc/$(engine)/environ | grep -q "^GOMEMLIMIT="' "the engine runs with a memory limit"
+try '! grep -q accepted /tmp/mirax/xray-*.log' "and does not log every connection"
 
-say "Save & Apply commits and rebuilds"
-# LuCI's handleSave only stages edits into /tmp/.uci; committing them is the
-# job of the base handleSaveApply, which these pages replace. So the page
-# commits and rebuilds in one rpcd call - procd will not register a reload
-# trigger for a service with no instances, so nothing else is guaranteed to
-# notice the change.
-try 'grep -q "save_apply" /usr/libexec/rpcd/luci.mirax' "the backend exposes save_apply"
-try 'grep -q "save_apply" /usr/share/rpcd/acl.d/luci-app-mirax.json' "and the ACL grants it"
-try 'grep -q "saveApply" /www/luci-static/resources/view/mirax/routing.js' "the routing page uses it"
-try 'grep -q "saveApply" /www/luci-static/resources/view/mirax/settings.js' "so does the settings page"
-try '! grep -q "procd_add_reload_trigger" /etc/init.d/mirax' "no reload trigger is claimed that would not register"
+say "saving a form"
+try 'login; rpc $SID uci set "{\"config\":\"mirax\",\"section\":\"routing\",\"values\":{\"domain\":[\"https://Saved.example/x\",\"junk entry\"],\"subnet\":[\"203.0.113.0/24\",\"abc\"]}}" >/dev/null
+	rpc $SID uci commit "{\"config\":\"mirax\"}" >/dev/null; job "{\"action\":\"apply\",\"args\":[]}" &&
+	grep -q Saved.example /etc/config/mirax && grep -q "domain:saved.example" $(config)' "an edit made in the panel reaches the running config"
+try '! grep -qE "junk|abc" $(config)' "a typo is skipped instead of breaking everything"
+grep -q "callCommit('mirax')" package/mirax/root/www/luci-static/resources/mirax/actions.js && ok "the page commits in its own session" || bad "the page does not commit"
+try 'a=$(engine); mirax apply; [ "$a" = "$(engine)" ]' "an apply that changes nothing leaves the engine alone"
+try 'a=$(engine); echo new-list > /etc/mirax/assets/geosite.dat; mirax apply >/dev/null; rm /etc/mirax/assets/geosite.dat; [ "$a" != "$(engine)" ]' "new lists do restart it"
+try 'login; id=main_2; uci set mirax.$id.url=http://10.99.0.101/broken; uci commit mirax; ! mirax update; [ "$(mirax nodes | wc -l)" = 3 ]; r=$?; uci set mirax.$id.url=http://10.99.0.101/good; uci commit mirax; exit $r' \
+	"a broken answer from the provider does not replace the nodes"
 
-run 'uci -q delete mirax.routing.domain; uci commit mirax; mirax generate' >/dev/null 2>&1
-# add_list, because that is what LuCI writes for a list option - `uci set`
-# would make it a scalar and del_list could not touch it afterwards.
-run 'uci add_list mirax.routing.domain="staged-by-luci.example"' >/dev/null 2>&1
-try 'uci changes mirax | grep -q staged-by-luci' "an edit stages without committing"
-try '! grep -q "staged-by-luci" /etc/config/mirax' "and is not in the config yet"
-try 'echo "{}" | /usr/libexec/rpcd/luci.mirax call save_apply | grep -q "\"success\": true"' \
-	"save_apply commits and rebuilds"
-try 'grep -q "staged-by-luci" /etc/config/mirax' "the edit reached the config"
-try 'jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].domain[*]" | grep -qx "domain:staged-by-luci.example"' \
-	"and the generated Xray config"
-try '[ -z "$(uci changes mirax)" ]' "nothing is left pending"
-
-# Removal has to travel the same way, not just addition.
-run 'uci -q del_list mirax.routing.domain="staged-by-luci.example"' >/dev/null 2>&1
-run 'echo "{}" | /usr/libexec/rpcd/luci.mirax call save_apply' >/dev/null 2>&1
-try '! jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].domain[*]" | grep -q "staged-by-luci"' \
-	"removing an entry propagates too"
-run 'uci -q delete mirax.routing.domain; uci commit mirax; mirax generate' >/dev/null 2>&1
-
-say "slots and handover arithmetic"
-try '. /usr/lib/mirax/common.sh && [ "$(mirax_slot_port a)" = 1602 ] && [ "$(mirax_slot_port b)" = 1604 ]' \
-	"the two slots get different tproxy ports"
-try '. /usr/lib/mirax/common.sh && [ "$(mirax_slot_other)" != "$(mirax_slot_active)" ]' \
-	"the standby slot is the other one"
-try '. /usr/lib/mirax/common.sh && [ "$(mirax_mem_available)" -gt 0 ]' \
-	"free memory is readable"
-try '. /usr/lib/mirax/network.sh && f=$(mirax_nft_build 1604) && grep -q "127.0.0.1:1604" "$f" && head -2 "$f" | grep -q "^delete table"' \
-	"the ruleset can be built for either port, and replaces the table atomically"
-
-say "an unchanged config does not cost a restart"
-run 'mirax generate' >/dev/null 2>&1
-try 'MIRAX_VERBOSE=1 mirax generate 2>&1 | grep -q "config unchanged"' \
-	"regenerating identical output is recognised"
-run 'uci add_list mirax.routing.domain="restart-trigger.example"; uci commit mirax' >/dev/null 2>&1
-try '! MIRAX_VERBOSE=1 mirax generate 2>&1 | grep -q "config unchanged"' \
-	"a real change is not mistaken for one"
-run 'uci -q del_list mirax.routing.domain="restart-trigger.example"; uci commit mirax; mirax generate' >/dev/null 2>&1
-
-say "commented entries are parked, not applied"
-run 'uci -q delete mirax.routing.domain
-     uci add_list mirax.routing.domain="# a note"
-     uci add_list mirax.routing.domain="#parked.example"
-     uci add_list mirax.routing.domain="active.example"
-     uci add_list mirax.routing.exclude_subnet="# and here too"
-     uci commit mirax; mirax generate' >/dev/null 2>&1
-try 'jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].domain[*]" | grep -qx "domain:active.example"' \
-	"an active domain reaches the config"
-try '! jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].domain[*]" | grep -q "parked\|# "' \
-	"commented domains do not"
-try '. /usr/lib/mirax/network.sh && f=$(mirax_nft_build) && ! grep -o "elements = {.*}" "$f" | grep -q "#"' \
-	"commented subnets stay out of the nft set"
-run 'uci -q delete mirax.routing.domain
-     uci -q del_list mirax.routing.exclude_subnet="# and here too"
-     uci commit mirax; mirax generate' >/dev/null 2>&1
-
-say "DNS upstream accepts both a URL and a bare host"
-run 'uci set mirax.main.dns_upstream="https://dns.quad9.net/dns-query"; uci commit mirax; mirax generate' >/dev/null 2>&1
-try 'jsonfilter -i /etc/mirax/xray-a.json -e "@.dns.servers[0]" | grep -qx "https://dns.quad9.net/dns-query"' "full DoH URL is used as given"
-run 'uci set mirax.main.dns_upstream="cloudflare-dns.com"; uci commit mirax; mirax generate' >/dev/null 2>&1
-try 'jsonfilter -i /etc/mirax/xray-a.json -e "@.dns.servers[0]" | grep -qx "https://cloudflare-dns.com/dns-query"' "bare host gets the /dns-query path"
-try 'XRAY_LOCATION_ASSET=/etc/mirax/assets xray run -test -c /etc/mirax/xray-a.json' "xray still accepts the config"
-run 'uci set mirax.main.dns_upstream="https://dns.google/dns-query"; uci commit mirax; mirax generate' >/dev/null 2>&1
-
-say "routing profiles"
-try 'mirax profile add alice Алиса >/dev/null 2>&1 && mirax profile add bob Боб >/dev/null 2>&1; mirax profiles | grep -q alice' \
-	"profiles can be created"
-run 'mirax profiles | sed "s/^/  /"'
-try '! mirax profile add "BAD_ID" 2>/dev/null' "an id that is not a valid host name is refused"
-run 'uci add_list mirax.alice.domain="alice-only.example"
-     uci add_list mirax.bob.domain="bob-only.example"
-     uci add_list mirax.bob.domain="#parked.example"
-     uci commit mirax; mirax generate' >/dev/null 2>&1
-try 'jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].domain[*]" | grep -qx "domain:alice-only.example"' \
-	"one profile's domains reach the config"
-try 'jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].domain[*]" | grep -qx "domain:bob-only.example"' \
-	"so do the other's"
-try '! jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].domain[*]" | grep -q parked' \
-	"commented entries stay parked here too"
-run 'uci set mirax.bob.enabled=0; uci commit mirax; mirax generate' >/dev/null 2>&1
-try '! jsonfilter -i /etc/mirax/xray-a.json -e "@.routing.rules[*].domain[*]" | grep -q "bob-only"' \
-	"a disabled profile contributes nothing"
-run 'uci set mirax.bob.enabled=1; uci commit mirax' >/dev/null 2>&1
-
-say "the local-domain portal"
-# Two halves, because this container has no procd or ubus: the uhttpd
-# section we write is checked as configuration, and the pages are checked
-# against a uhttpd started by hand with those very options.
-run 'uci set mirax.main.portal_ip=127.0.0.1
-     uci set mirax.main.portal_port=18080
-     uci commit mirax
-     mirax portal start' >/dev/null 2>&1
-
-try 'uci -q get uhttpd.mirax_portal | grep -q uhttpd' "a uhttpd section is written for the portal"
-try 'uci -q get uhttpd.mirax_portal.listen_http | grep -q "127.0.0.1:18080"' "it listens where configured"
-try 'uci -q get uhttpd.mirax_portal.interpreter | grep -q "\.uc=/usr/bin/ucode"' "with the ucode interpreter mapped"
-try 'uci -q get uhttpd.mirax_portal.index_page | grep -q index.uc' "and index.uc as the index page"
-printf '  \033[33mskip\033[0m %s\n' "starting it as a service (no procd in this container)"
-
-run '
-  for p in $(ps w | grep "[u]httpd -h /usr/share/mirax/portal" | awk "{print \$1}"); do kill -9 $p 2>/dev/null; done
-  sleep 1
-  uhttpd -h /usr/share/mirax/portal -I index.uc -i .uc=/usr/bin/ucode -p 127.0.0.1:18080 >/dev/null 2>&1 &
-  sleep 1
-  : > /tmp/portal-results
-
-  body=$(curl -s -m 10 -H "Host: alice.mirax.cfg" http://127.0.0.1:18080/)
-  echo "$body" | grep -q "Домены через VPN"  && echo "renders=ok"     >> /tmp/portal-results
-  echo "$body" | grep -q "alice-only.example"  && echo "own-entries=ok" >> /tmp/portal-results
-  echo "$body" | grep -q "bob-only.example" || echo "isolated=ok"    >> /tmp/portal-results
-
-  code=$(curl -s -m 10 -o /dev/null -w "%{http_code}" -H "Host: nobody.mirax.cfg" http://127.0.0.1:18080/)
-  [ "$code" = "404" ] && echo "unknown-404=ok" >> /tmp/portal-results
-
-  code=$(curl -s -m 15 -o /dev/null -w "%{http_code}" -H "Host: alice.mirax.cfg" \
-         --data-urlencode "domain=added-by-portal.example" --data "subnet=" \
-         http://127.0.0.1:18080/)
-  case "$code" in 30*) echo "post-redirect=ok" >> /tmp/portal-results ;; esac
-
-  uci -q get mirax.alice.domain | grep -q added-by-portal.example && echo "persisted=ok" >> /tmp/portal-results
-
-  for p in $(ps w | grep "[u]httpd -h /usr/share/mirax/portal" | awk "{print \$1}"); do kill -9 $p 2>/dev/null; done
-' >/dev/null 2>&1
-
-try 'grep -q "^renders=ok$" /tmp/portal-results'       "a profile page renders for its own host"
-try 'grep -q "^own-entries=ok$" /tmp/portal-results'   "it shows that profile's entries"
-try 'grep -q "^isolated=ok$" /tmp/portal-results'      "and not the other profile's"
-try 'grep -q "^unknown-404=ok$" /tmp/portal-results'   "an unknown profile gets a 404"
-try 'grep -q "^post-redirect=ok$" /tmp/portal-results' "saving from the portal redirects"
-try 'grep -q "^persisted=ok$" /tmp/portal-results'     "and the entry actually lands in UCI"
-
-run 'mirax portal stop' >/dev/null 2>&1
-try '! uci -q get uhttpd.mirax_portal | grep -q uhttpd' "stopping removes the uhttpd section again"
-run 'uci -q delete mirax.alice; uci -q delete mirax.bob; uci commit mirax' >/dev/null 2>&1
+say "ready-made lists"
+run 'uci add_list mirax.routing.community=telegram; uci commit mirax; sed -i "s|\"base_url\": *\"[^\"]*\"|\"base_url\": \"http://10.99.0.101/junk\"|" /usr/share/mirax/catalog.json' >/dev/null
+try 'mirax rulesets; [ ! -s /etc/mirax/assets/geosite.dat ] && mirax apply' "a block page instead of the lists is not stored"
+run 'sed -i "s|/junk|/lists|" /usr/share/mirax/catalog.json' >/dev/null
+try 'mirax rulesets && [ -s /etc/mirax/assets/geosite.dat ] && grep -q geosite:telegram $(config)' "the lists are downloaded and used"
+before="$(served)"; sees listed.example 200 "a site from a list opens"
+[ "$(served)" -gt "$before" ] && ok "through the tunnel" || bad "but not through the tunnel"
 
 say "nodes"
-try 'mirax nodes' "mirax nodes"
-run 'mirax nodes | sed "s/^/  /"'
+try 'mirax ping-all; mirax pings | grep -A1 "Node+One" | grep -q "ms\": [0-9]" && mirax pings | grep -A1 Dead | grep -q null' "all nodes are measured through one tunnel"
+try 'mirax switch "Node+One" && grep -q "10.99.0.1\"" $(config)' "a node with a plus in its name can be chosen"
+try '! mirax switch nope && [ "$(uci get mirax.main.active_node)" = "Node+One" ]' "an unknown one is refused"
+sees 203.0.113.9 200 "traffic flows after the switch"
 
-say "the tunnel actually carries traffic"
-# While the provider is refusing the subscription it also refuses the
-# tunnel, so a failure here says nothing about the code.
-if [ "$LIVE" = 'refused' ] && ! run 'mirax ping' >/dev/null 2>&1; then
-	printf '  \033[33mskip\033[0m %s\n' "node unreachable while the subscription is refused"
-	run 'mirax pings >/dev/null 2>&1 || true'
-else
-	try 'mirax ping' "ping the active node through a real request"
-	run 'mirax ping 2>/dev/null | sed "s/^/  /"'
-	try 'mirax pings | grep -q "\"ms\""' "the measurement is cached for the UI"
-fi
+# ---- the way it breaks -----------------------------------------------------------
 
-say "unsupported nodes are still listed, with a reason"
-run 'printf "%s\n" "hy2://secret@example.org:12443?sni=example.org#Hysteria node" >> /etc/mirax/nodes.txt'
-try 'echo "{}" | /usr/libexec/rpcd/luci.mirax call nodes | grep -q "hysteria2"' \
-	"the hysteria2 entry is reported with its reason"
-run 'echo "{}" | /usr/libexec/rpcd/luci.mirax call nodes | grep -A2 "\"hy2\"" | sed "s/^/  /"'
-run 'sed -i "/^hy2:/d" /etc/mirax/nodes.txt'
+say "the engine dies"
+# Past the drain of the last switch, or the old engine would answer for it.
+run 'sleep 4; kill -9 $(engine)' >/dev/null
+[ "$(lan site.example)" = 000 ] && ok "everything stops, names included (this is the outage)" || bad "the outage did not happen, the rest proves nothing"
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do [ "$(lan site.example)" = 200 ] && break; sleep 1; done
+sees site.example 200 "the LAN is back without anybody's help"
+sees 203.0.113.9  200 "and so is the tunnel"
+try 'mirax status | grep -q "restarts: *1 since"' "the restart is counted"
 
-say "the socket shortcut is TCP-only"
-# With UDP in that match, xray's transparent reply socket swallows every
-# datagram after the first: DNS, QUIC, games and voice all die quietly while
-# TCP looks fine. Regression guard.
-try '. /usr/lib/mirax/network.sh && f=$(mirax_nft_build) && grep -q "meta l4proto tcp socket transparent 1" "$f"' \
-	"the divert rule matches TCP only"
-try '. /usr/lib/mirax/network.sh && f=$(mirax_nft_build) && ! grep -qE "l4proto \{ *tcp, *udp *\} socket transparent" "$f"' \
-	"and never both protocols"
-try '. /usr/lib/mirax/network.sh && f=$(mirax_nft_build) && grep -q "meta l4proto udp counter tproxy" "$f"' \
-	"UDP still reaches tproxy on every packet"
-# The hold file only exists while steering is up, which it never is here,
-# so check the shape the script would emit.
-try 'grep -q "l4proto tcp socket transparent 1 return" /usr/lib/mirax/network.sh' \
-	"the hold chain has the same shape"
-try '! grep -q "l4proto { tcp, udp } socket transparent" /usr/lib/mirax/network.sh' \
-	"neither chain matches UDP on the socket shortcut"
+try 'mv /usr/bin/xray /usr/bin/xray.off; kill -9 $(engine); sleep 12; ! nft list table inet mirax' "with no way to start it the LAN goes direct"
+try 'mv /usr/bin/xray.off /usr/bin/xray; mirax apply; sleep 4; kill -9 $(engine); sleep 9; [ "$(engines)" = 1 ]' "and earlier failures do not delay the next rescue"
+try '/etc/init.d/mirax stop; mirax start; /etc/init.d/mirax running' "starting by hand brings the watchdog along"
 
-say "nftables ruleset"
-# The `socket` expression needs nft_socket, which the WSL kernel under this
-# container does not provide; the router has it, so check the rest here.
-if run 'lsmod 2>/dev/null | grep -q nft_socket'; then
-	try '. /usr/lib/mirax/network.sh && f=$(mirax_nft_build) && nft -c -f "$f"' "generated nft ruleset is valid"
-else
-	try '. /usr/lib/mirax/network.sh && f=$(mirax_nft_build) && grep -v "socket transparent" "$f" > /tmp/mirax/nosock.nft && nft -c -f /tmp/mirax/nosock.nft' \
-		"nft ruleset is valid (socket rule skipped: no nft_socket in this kernel)"
-fi
+say "a config that does not start"
+try 'uci set mirax.main.dns_listen=192.0.2.77; uci commit mirax; ! mirax apply' "is reported as a failure (handover)"
+sees site.example 200 "with the previous one still serving"
+try 'uci set mirax.main.handover=0; uci commit mirax; ! mirax apply' "is reported as a failure (in place)"
+sees site.example 200 "with the previous one back"
+run 'uci set mirax.main.dns_listen=127.0.0.42; uci set mirax.main.handover=1; uci commit mirax; mirax apply' >/dev/null
 
-say "rpcd backend"
-try '/usr/libexec/rpcd/luci.mirax list' "backend lists its methods"
-try 'echo "{}" | /usr/libexec/rpcd/luci.mirax call status' "backend status call"
-run 'echo "{}" | /usr/libexec/rpcd/luci.mirax call status | sed "s/^/  /"'
-try 'echo "{}" | /usr/libexec/rpcd/luci.mirax call nodes' "backend nodes call"
+say "a reboot with such a config"
+try '/etc/init.d/mirax stop; uci set mirax.main.dns_listen=192.0.2.77; uci commit mirax; rm -rf /var/run/mirax; /etc/init.d/mirax start; sleep 8; [ "$(engines)" = 1 ] && nft list table inet mirax' \
+	"still comes up, on the previous config"
+sees site.example 200 "and names resolve"
+try 'uci set mirax.main.tproxy_port=1700; uci commit mirax; ! mirax apply' "another port on top of it is refused as well"
+sleep 6
+sees site.example 200 "without losing what works"
+sees 203.0.113.9  200 "the tunnel included"
+try 'uci set mirax.main.dns_listen=127.0.0.42; uci commit mirax; mirax apply && nft list table inet mirax | grep -q ":170[02] "' "with the mistake gone, the new port is used"
+sees 203.0.113.9 200 "and carries traffic"
+run 'uci set mirax.main.tproxy_port=1602; uci commit mirax; mirax apply' >/dev/null
+
+say "an engine that keeps dying"
+run 'rm -f /var/run/mirax/restarts; mv /usr/bin/xray /usr/bin/xray.real
+cat > /usr/bin/xray <<"X"
+#!/bin/sh
+[ "$2" = -c ] || exec /usr/bin/xray.real "$@"
+/usr/bin/xray.real "$@" & p=$!
+sleep 5; kill -9 $p; exit 1
+X
+chmod +x /usr/bin/xray; kill -9 $(engine)' >/dev/null
+for i in $(seq 1 50); do run 'nft list table inet mirax' >/dev/null || break; sleep 2; done
+try '! nft list table inet mirax && logread | grep -q "times in five minutes"' "is given a rest, with the LAN going direct"
+try 'mv /usr/bin/xray.real /usr/bin/xray; rm -f /var/run/mirax/restarts; mirax apply' "and is back once it is repaired"
+
+say "several things at once"
+try 'mirax switch "Node+One" & sleep 1; mirax switch "🇸🇪 Sweden"; wait $!; sleep 4; [ "$(engines)" = 1 ] && grep -q "10.99.0.2\"" $(config)' "two switches in a row end with one engine on the last choice"
+try 'mirax apply & sleep 1; mirax stop; wait $!; sleep 6; [ "$(engines)" = 0 ] && ! nft list table inet mirax' "stop wins over an apply in progress"
+try 'mirax apply; sleep 6; [ "$(engines)" = 0 ]' "and a later save does not turn it back on"
+try 'mirax start && [ "$(engines)" = 1 ]' "until it is started again"
+# Both queue behind something slow; the last one has to win whoever gets in first.
+race() { run "for t in 1 2 3; do flock /var/lock/mirax.lock sleep 3 & sleep 0; (sleep 1; mirax $1) & (sleep 2; mirax $2) & sleep 1; wait \$!; sleep 6; $3 || exit 1; done"; }
+if race enable disable '[ "$(engines)" = 0 ] && ! nft list table inet mirax' >/dev/null; then ok "enable, then disable: off"; else bad "enable, then disable: not off"; fi
+if race disable enable '[ "$(engines)" = 1 ] && nft list table inet mirax' >/dev/null; then ok "disable, then enable: on"; else bad "disable, then enable: not on"; fi
+if race start stop '[ "$(engines)" = 0 ] && ! nft list table inet mirax' >/dev/null; then ok "start, then stop: stopped"; else bad "start, then stop: not stopped"; fi
+run 'mirax start' >/dev/null
+
+say "housekeeping"
+try '. /usr/lib/mirax/rulesets.sh; mirax_bootstrap_start; p=$(cat $BOOTSTRAP_PIDFILE); exec 8>&-; mirax_bootstrap_reap; sleep 1; ! grep -q bootstrap /proc/$p/cmdline' "an abandoned test tunnel is removed"
+run 'rm -f /etc/mirax/assets/geosite.dat /tmp/mirax/geosite.dat /tmp/mirax/geosite.tried' >/dev/null
+for i in $(seq 1 40); do run '[ -s /etc/mirax/assets/geosite.dat ]' >/dev/null && break; sleep 2; done
+try '[ -s /etc/mirax/assets/geosite.dat ]' "missing lists are fetched without being asked"
+sleep 4
+
+say "the network restarts"
+run 'ip rule del pref 1602; ip addr del 192.168.1.2/24 dev br-lan; ACTION=ifup INTERFACE=lan sh /etc/hotplug.d/iface/95-mirax; sleep 5' >/dev/null
+try '. /usr/lib/mirax/network.sh; mirax_steering_complete' "the route comes back"
+try 'ip addr show br-lan | grep -q 192.168.1.2/' "and the address of the personal pages"
+
+try '/etc/init.d/mirax stop; rm -f /var/run/mirax/stopped; ACTION=ifup INTERFACE=lan sh /etc/hotplug.d/iface/95-mirax; sleep 4; r=$(engines); /etc/init.d/mirax start; sleep 6; [ "$r" = 0 ] && [ "$(engines)" = 1 ]' \
+	"but does not start a stopped service"
+
+say "personal pages"
+try 'mirax profile add my-pc "Аня" && [ "$(page my-pc)" = 200 ] && grep -q "<h1>Аня" /tmp/page' "a name with a dash gets its page"
+try '[ "$(page my-pc -H "Origin: http://my-pc.mirax.cfg" --data-urlencode "domain=mine.example" -d subnet=)" = 303 ]; sleep 6; grep -q "domain:mine.example" $(config)' "saving it reaches the config"
+try '[ "$(page my-pc -d "domain=not a site&subnet=")" = 422 ]' "nonsense is sent back"
+try '[ "$(page my-pc -H "Origin: http://evil.example" -d "domain=evil.example&subnet=")" = 403 ]' "another site cannot post here"
+try '[ "$(page my-pc -d x=1)" = 400 ] && uci get mirax.my_pc.domain | grep -q mine.example' "an incomplete request does not wipe the list"
+try '[ "$(page my-pc -d "domain=mine.example&subnet=203.000.113.0/24")" = 422 ]' "an address Xray would choke on is sent back too"
+try 'mirax profile add bob >/dev/null; for i in 1 2 3 4 5 6; do page my-pc -d "domain=a$i.example&subnet=" >/dev/null & p=$!; page bob -d "domain=b$i.example&subnet=" >/dev/null; wait $p; [ "$(uci get mirax.my_pc.domain) $(uci get mirax.bob.domain)" = "a$i.example b$i.example" ] || exit 1; done' \
+	"two people saving at once both keep their changes"
+try 'for i in 1 2 3 4 5 6; do page bob -d "domain=c$i.example&subnet=" >/dev/null & p=$!; mirax sub add "Extra$i" http://x.example/ >/dev/null; wait $p; [ "$(uci get mirax.bob.domain)" = c$i.example ] && [ "$(uci get mirax.extra$i)" = subscription ] || exit 1; mirax sub del extra$i; done' \
+	"and neither does a change in the panel get lost"
+try '[ "$(page nobody)" = 404 ]' "an unknown name gets a 404"
+timeout 8 docker exec $R-cli curl -s -m 5 http://my-pc.mirax.cfg/ | grep -q Аня && ok "the name resolves on the LAN" || bad "the name does not resolve on the LAN"
+
+say "subscriptions"
+try 'mirax sub add Rejected http://10.99.0.101/rejected >/dev/null; n="$(uci get mirax.main.active_node)"; ! mirax sub use rejected && [ "$(uci get mirax.main.active_sub)" = main_2 ] && [ "$(uci get mirax.main.active_node)" = "$n" ] && [ "$(mirax nodes | wc -l)" = 3 ] && mirax apply; r=$?; mirax sub del rejected; exit $r' \
+	"one whose nodes Xray refuses does not replace the one in use"
+
+say "off"
+try 'login; job "{\"action\":\"sub_import\",\"args\":[\"Other\",\"http://10.99.0.101/other\"]}" && mirax sub use other && mirax sub del other && sleep 4 && [ "$(mirax subs | grep -c "^\*")" = 1 ] && [ "$(engines)" = 1 ]' \
+	"deleting the subscription in use moves on to the next"
+try 'login; job "{\"action\":\"disable\",\"args\":[]}"; sleep 4; [ "$(engines)" = 0 ] && ! nft list table inet mirax && [ "$(uci get mirax.main.enabled)" = 0 ]' "the power button turns it off for good"
+try '/etc/init.d/mirax stop; uci get uhttpd.main.listen_http | grep -q "0.0.0.0:80" && ! ip addr show br-lan | grep -q 192.168.1.2/' "stopping the service gives LuCI its listener back"
 
 printf '\n'
 if [ "$fail" -eq 0 ]; then
