@@ -225,4 +225,4 @@ cd <sdk> && make package/mirax/compile V=s
 ```
 
 Команда на роутере: `./scripts/rsh 'mirax status'`. Наполнить зеркало Xray
-вручную: `./scripts/mirror-xray.sh`, нужен `GITLAB_TOKEN` в `.env`.
+вручную: `./scripts/mirror-xray.sh`, нужен `GITLAB_COM_TOKEN` в `.env`.

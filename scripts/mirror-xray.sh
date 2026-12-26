@@ -5,10 +5,10 @@
 # The scheduled GitLab job does this on its own; this script is for seeding
 # the registry the first time, or for pushing a specific version by hand.
 #
-# Needs a GitLab token with the `api` scope in .env:
-#     GITLAB_TOKEN=glpat-...
+# Needs a gitlab.com token with the `api` scope in .env:
+#     GITLAB_COM_TOKEN=glpat-...
 #
-#   ./scripts/mirror-xray.sh              latest upstream release
+#   ./scripts/mirror-xray.sh              newest upstream release that has .ipk files
 #   ./scripts/mirror-xray.sh v26.9.9      a specific tag
 set -euo pipefail
 
@@ -20,11 +20,21 @@ PROJECT='extremebleem%2Fopenwrt-xray'
 PKG_NAME='openwrt-xray'
 ARCHS=${MIRROR_ARCHS:-'aarch64_cortex-a53 aarch64_cortex-a72 aarch64_generic x86_64'}
 
-: "${GITLAB_TOKEN:?set GITLAB_TOKEN in .env (a token with the api scope)}"
+: "${GITLAB_COM_TOKEN:?set GITLAB_COM_TOKEN in .env (a gitlab.com token with the api scope)}"
 
 TAG="${1:-}"
-[ -n "$TAG" ] || TAG="$(curl -fsSL "https://api.github.com/repos/$UPSTREAM/releases/latest" \
-	| sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)"
+# Not releases/latest: a release may come out without the .ipk files.
+[ -n "$TAG" ] || TAG="$(curl -fsSL "https://api.github.com/repos/$UPSTREAM/releases?per_page=20" \
+	| python3 -c '
+import sys, json
+pkg, archs = sys.argv[1], sys.argv[2].split()
+for r in json.load(sys.stdin):
+    if r["draft"] or r["prerelease"]: continue
+    ver = r["tag_name"].removeprefix("v")
+    names = {a["name"] for a in r["assets"]}
+    if any(f"{pkg}_{ver}-1_{a}.ipk" in names for a in archs):
+        print(r["tag_name"]); break' "$PKG_NAME" "$ARCHS")"
+[ -n "$TAG" ] || { echo "none of the last releases has an .ipk for: $ARCHS" >&2; exit 1; }
 VER="${TAG#v}"
 
 WORK="$(mktemp -d)"
@@ -32,7 +42,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 API="https://gitlab.com/api/v4/projects/$PROJECT"
 BASE="$API/packages/generic/$PKG_NAME/$VER"
-AUTH=(--header "PRIVATE-TOKEN: $GITLAB_TOKEN")
+AUTH=(--header "PRIVATE-TOKEN: $GITLAB_COM_TOKEN")
 
 echo "==> upstream $TAG -> package version $VER"
 
