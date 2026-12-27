@@ -57,9 +57,10 @@
 .mirax .cbi-section-node h3, .mirax .cbi-section > h3 { text-transform: none }
 
 /* the ready-made lists: two dozen checkboxes, in columns */
-.mirax [data-name=community] .cbi-value-field > div { columns: 14rem; column-gap: 1.5rem }
-.mirax [data-name=community] .cbi-checkbox { display: flex; gap: .4em; align-items: center; padding: .3em 0; break-inside: avoid; cursor: pointer }
-.mirax [data-name=community] br { display: none }
+.mirax [data-name^=community] .cbi-value-field > div { columns: 14rem; column-gap: 1.5rem }
+.mirax [data-name^=community] .cbi-value-description { column-span: all; margin-top: .4em }
+.mirax [data-name^=community] .cbi-checkbox { display: flex; gap: .4em; align-items: center; padding: .3em 0; break-inside: avoid; cursor: pointer }
+.mirax [data-name^=community] br { display: none }
 
 /* zapret: lists and strategies */
 .mirax .mx-item { border-top: 1px solid var(--mx-line); padding: .6rem 0 }

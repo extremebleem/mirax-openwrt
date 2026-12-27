@@ -25,7 +25,7 @@ mirax_geosite_url() {
 mirax_enabled_lists() {
 	local name known
 	known="$(jsonfilter -i "$MIRAX_CATALOG" -e '@.sets[*].name' 2>/dev/null)"
-	for name in $(uci -q get mirax.routing.community); do
+	for name in $(uci -q get mirax.routing.community; uci -q get mirax.routing.community_zapret); do
 		printf '%s\n' "$known" | grep -qx "$name" && echo "$name"
 	done
 }

@@ -141,23 +141,29 @@ if (!length(strategies))
 
 // ---- lists ---------------------------------------------------------------------
 
-// Sites meant for the VPN. As long as it is up they never leave the router
-// directly and this list matches nothing; when it is down, zapret at least
-// tries. Costs nothing either way.
-function vpn_domains() {
-	if (opt('cover_vpn', '1') != '1')
-		return [];
-	let out = active_entries(uci.get('mirax', 'routing', 'domain'));
+// Everybody's own sites and those of the ready-made lists.
+function routed(option, community) {
+	let out = active_entries(uci.get('mirax', 'routing', option));
 	uci.foreach('mirax', 'profile', function(s) {
 		if (s.enabled != '0')
-			push(out, ...active_entries(s.domain));
+			push(out, ...active_entries(s[option]));
 	});
-	let community = uci.get('mirax', 'routing', 'community');
-	let all = geosite_lists();
-	for (let name in active_entries(community))
+	let names = active_entries(uci.get('mirax', 'routing', community));
+	let all = length(names) ? geosite_lists() : {};
+	for (let name in names)
 		push(out, ...(all[geosite_code(name, all)] ?? []));
 	return out;
 }
+
+// Two lists are not files but come from the routing settings.
+const ROUTED = {
+	// Sites meant for the VPN. As long as it is up they never leave the router
+	// directly and this list matches nothing; when it is down, zapret at least
+	// tries. Costs nothing either way.
+	vpn: () => opt('cover_vpn', '1') == '1' ? routed('domain', 'community') : [],
+	// Sites sent past the VPN, to be opened by zapret.
+	direct: () => routed('zapret_domain', 'community_zapret')
+};
 
 function clean_host(s) {
 	// ^ in front: this very name, without its subdomains.
@@ -186,8 +192,8 @@ function use_list(name, kind, st) {
 	if (raw != null && ord(raw, 0) == 0xef && ord(raw, 1) == 0xbb && ord(raw, 2) == 0xbf)
 		raw = substr(raw, 3);
 	let items;
-	if (name == 'vpn')
-		items = vpn_domains();
+	if (ROUTED[name])
+		items = ROUTED[name]();
 	else if (raw == null)
 		die(st + ': there is no list "' + name + '"');
 	else
@@ -271,6 +277,9 @@ for (let i = 0; i < length(strategies); i++) {
 
 	save(out + '/args/' + st.name, join('\n', [ ...base, ...args ]) + '\n');
 }
+
+if (!lists.direct && length(ROUTED.direct()))
+	warn('mirax: no strategy uses {lists}/direct.txt, so the sites sent past the VPN go out as they are\n');
 
 // ---- nft ----------------------------------------------------------------------------
 

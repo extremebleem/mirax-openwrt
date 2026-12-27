@@ -105,8 +105,8 @@ var Lists = {
 		});
 	},
 
-	boxes: function() {
-		return Array.prototype.slice.call(document.querySelectorAll('[data-name=community] input[type=checkbox]'));
+	boxes: function(name) {
+		return Array.prototype.slice.call(document.querySelectorAll('[data-name=' + (name || 'community') + '] input[type=checkbox]'));
 	},
 
 	// As ticked on the page right now, saved or not.
@@ -184,6 +184,13 @@ var Lists = {
 				'click': function(ev) { ev.preventDefault(); ev.stopPropagation(); self.show(b.value); }
 			}, n ? String(n) : '?'));
 			b.addEventListener('change', function() { self.refresh(); });
+		});
+		this.boxes('community_zapret').forEach(function(b) {
+			b.parentNode.appendChild(E('button', {
+				'type': 'button', 'class': 'mx-count', 'title': _('Показать сайты списка'),
+				'aria-label': _('Показать сайты: ') + self.labels[b.value],
+				'click': function(ev) { ev.preventDefault(); ev.stopPropagation(); self.show(b.value); }
+			}, String((self.data[b.value] || []).length || '?')));
 		});
 	},
 
@@ -284,13 +291,15 @@ function whereCard() {
 			if (!r || r.error)
 				return dom.content(out, E('p', { 'class': 'mx-bad' }, (r && r.error) || _('Роутер не ответил')));
 			var first = r.hits[0], vpn = first && first.to == 'vpn', lines = [];
-			var title = vpn ? (r.vpn_on ? _('через VPN') : _('пошёл бы через VPN, но он выключен'))
+			var title = first && first.to == 'zapret' ? _('через Zapret, мимо VPN') : vpn ? (r.vpn_on ? _('через VPN') : _('пошёл бы через VPN, но он выключен'))
 				: r.zapret && r.zapret.list != 'vpn' ? _('напрямую, через Zapret') : _('напрямую');
 
-			r.hits.forEach(function(h) { lines.push((h.to == 'vpn' ? _('VPN: ') : _('Напрямую: ')) + reason(h) + ', ' + h.entry); });
+			r.hits.forEach(function(h) { lines.push((h.to == 'vpn' ? _('VPN: ') : h.to == 'zapret' ? _('Zapret: ') : _('Напрямую: ')) + reason(h) + ', ' + h.entry); });
 			if (vpn && (first.kind == 'subnet' || (first.kind == 'profile' && first.entry.indexOf('/') > 0)))
 				lines.push(_('Имени сайта нет ни в одном списке: сработал его адрес ') + r.ips.join(', '));
-			if (r.zapret && r.zapret.list != 'vpn')
+			if (first && first.to == 'zapret' && !r.zapret)
+				lines.push(_('Ни одна стратегия Zapret им не занимается: добавьте в неё --hostlist={lists}/direct.txt.'));
+			if (r.zapret && r.zapret.list != 'vpn' && r.zapret.list != 'direct')
 				lines.push(_('Zapret: список %s').format(r.zapret.list) + (vpn && r.vpn_on ? _(', но сайт до него не доходит: VPN важнее') : ''));
 			if (r.hits.filter(function(h) { return h.to == 'vpn'; }).length > 1)
 				lines.push(_('Правил несколько, хватило бы одного.'));
@@ -300,7 +309,7 @@ function whereCard() {
 				lines.push(_('Ни одно правило его не касается.'));
 
 			dom.content(out, [
-				E('p', { 'class': vpn && r.vpn_on ? 'mx-ok' : '' }, [ E('span', { 'class': 'mx-dot' }), E('b', {}, r.site + ' '), title ]),
+				E('p', { 'class': (vpn && r.vpn_on) || (first && first.to == 'zapret' && r.zapret) ? 'mx-ok' : '' }, [ E('span', { 'class': 'mx-dot' }), E('b', {}, r.site + ' '), title ]),
 				E('ul', { 'class': 'mx-small' }, lines.map(function(l) { return E('li', {}, l); }))
 			]);
 		});
@@ -332,23 +341,31 @@ return view.extend({
 		m = new form.Map('mirax');
 
 		s = m.section(form.NamedSection, 'routing', 'routing', _('Готовые списки'),
-			_('Сайты из отмеченных списков идут через VPN, остальное напрямую. Число рядом со списком показывает, сколько в нём сайтов; нажмите на него, чтобы их увидеть.'));
+			_('Списки можно вести через VPN или через Zapret, остальное идёт напрямую. Если сайт есть и там и там, он идёт через VPN. Число рядом со списком показывает, сколько в нём сайтов; нажмите на него, чтобы их увидеть.'));
 
-		o = s.option(form.MultiValue, 'community', _('Вести через VPN'));
-		// MultiValue draws a dropdown; a dozen switches read better in the open.
-		o.renderWidget = function(section_id, option_index, cfgvalue) {
-			var value = (cfgvalue != null) ? cfgvalue : this.default;
-			return new ui.Select(L.toArray(value), this.transformChoices(), {
-				id: this.cbid(section_id), widget: 'checkbox', multiple: true,
-				optional: true, orientation: 'vertical', sort: this.keylist
-			}).render();
-		};
-		(res[0].sets || []).forEach(function(set) {
-			o.value(set.name, set.label);
+		var zapretOff = uci.get('mirax', 'zapret', 'enabled') == '1' ? '' : _(' Сейчас Zapret выключен, и они идут через VPN.');
+		[ [ 'community_zapret', _('Вести через Zapret'), _('Для сайтов, которые замедляет или блокирует провайдер.') + zapretOff ],
+		  [ 'community', _('Вести через VPN'), _('Для сайтов, которые сами не пускают из России, и тех, что Zapret не открыл.') ] ].forEach(function(c) {
+			o = s.option(form.MultiValue, c[0], c[1], c[2]);
+			// MultiValue draws a dropdown; a dozen switches read better in the open.
+			o.renderWidget = function(section_id, option_index, cfgvalue) {
+				var value = (cfgvalue != null) ? cfgvalue : this.default;
+				return new ui.Select(L.toArray(value), this.transformChoices(), {
+					id: this.cbid(section_id), widget: 'checkbox', multiple: true,
+					optional: true, orientation: 'vertical', sort: this.keylist
+				}).render();
+			};
+			(res[0].sets || []).forEach(function(set) {
+				o.value(set.name, set.label);
+			});
 		});
 
 		s = m.section(form.NamedSection, 'routing', 'routing', _('Свои правила'),
 			_('По одной записи в строке. Чтобы временно отключить запись, поставьте перед ней #.'));
+
+		textList(s, 'zapret_domain', _('Домены через Zapret'),
+			_('Идут мимо VPN, даже если есть в его списках.') + zapretOff,
+			'example.com', badDomain, NOT_DOMAIN);
 
 		textList(s, 'domain', _('Домены через VPN'),
 			_('Вместе со всеми поддоменами. Можно вставить ссылку целиком.'),
@@ -386,6 +403,7 @@ return view.extend({
 		o.default = '1';
 		o.rmempty = false;
 
+		textList(s, 'zapret_domain', _('Домены через Zapret'), null, 'example.com', badDomain, NOT_DOMAIN).rows = 5;
 		textList(s, 'domain', _('Домены через VPN'), null, 'example.com', badDomain, NOT_DOMAIN).rows = 5;
 		textList(s, 'subnet', _('Подсети через VPN'), null, '203.0.113.0/24', badSubnet, NOT_SUBNET).rows = 3;
 

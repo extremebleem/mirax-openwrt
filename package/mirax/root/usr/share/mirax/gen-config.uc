@@ -82,10 +82,16 @@ let known = {};
 for (let s in catalog.sets)
 	known[s.name] = true;
 
-let geosites = [];
-if (file_size(GEOSITE_FILE)) {
+function geosites(option) {
+	let out = [], names = active_entries(uci.get('mirax', 'routing', option));
+	if (!length(names))
+		return out;
+	if (!file_size(GEOSITE_FILE)) {
+		warn('mirax: ' + GEOSITE_FILE + ' is missing, community lists are not applied\n');
+		return out;
+	}
 	let there = geosite_lists(true);
-	for (let name in active_entries(uci.get('mirax', 'routing', 'community'))) {
+	for (let name in names) {
 		if (!known[name]) {
 			warn('mirax: unknown list "' + name + '", skipped\n');
 			continue;
@@ -95,13 +101,18 @@ if (file_size(GEOSITE_FILE)) {
 			warn('mirax: list "' + name + '" is not in geosite.dat, skipped\n');
 			continue;
 		}
-		push(geosites, 'geosite:' + code);
+		push(out, 'geosite:' + code);
 	}
-} else {
-	warn('mirax: ' + GEOSITE_FILE + ' is missing, community lists are not applied\n');
+	return out;
 }
 
 let domains = map(merged('domain', clean_domain, 'domain'), d => 'domain:' + d);
+
+// Sites that go past the VPN because zapret opens them. With zapret off
+// nothing would, so then they are sites for the VPN like the others.
+let zapret_on = opt('zapret', 'enabled', '0') == '1';
+let past = map(merged('zapret_domain', clean_domain, 'domain'), d => 'domain:' + d);
+let past_lists = geosites('community_zapret');
 
 let rules = [];
 
@@ -113,11 +124,16 @@ let excludes = cleaned(active_entries(uci.get('mirax', 'routing', 'exclude_subne
 if (length(excludes))
 	push(rules, { type: 'field', ip: excludes, outboundTag: TAG_DIRECT });
 
-if (length(geosites))
-	push(rules, { type: 'field', domain: geosites, outboundTag: TAG_PROXY });
-
-if (length(domains))
-	push(rules, { type: 'field', domain: domains, outboundTag: TAG_PROXY });
+// The first match wins. What somebody typed goes before the ready-made lists,
+// so that one site can be taken out of a list either way.
+for (let r in [
+	[ past,                  zapret_on ? TAG_DIRECT : TAG_PROXY ],
+	[ domains,               TAG_PROXY ],
+	[ geosites('community'), TAG_PROXY ],
+	[ past_lists,            zapret_on ? TAG_DIRECT : TAG_PROXY ]
+])
+	if (length(r[0]))
+		push(rules, { type: 'field', domain: r[0], outboundTag: r[1] });
 
 let subnets = merged('subnet', clean_subnet, 'subnet');
 if (length(subnets))

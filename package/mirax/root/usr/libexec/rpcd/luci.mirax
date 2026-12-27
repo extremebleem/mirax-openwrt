@@ -218,19 +218,27 @@ function where(site) {
 	uci.foreach('mirax', 'profile', s => { if (s.enabled != '0') push(people, { name: s.name || s['.name'], s: s }); });
 
 	if (domain) {
-		let lists = geosite_lists(), ticked = active_entries(people[0].s.community);
+		// Without zapret its sites are sites for the VPN.
+		let past = uci.get('mirax', 'zapret', 'enabled') == '1' ? 'zapret' : 'vpn';
+		for (let r in [ [ 'zapret_domain', past ], [ 'domain', 'vpn' ] ])
+			for (let p in people) {
+				let e = covered_by(domain, as_set(active_entries(p.s[r[0]]), clean_domain));
+				if (e != null)
+					hit(r[1], p.name == '' ? 'own' : 'profile', p.name, e);
+			}
+
+		let lists = geosite_lists(), later = [];
+		let ticked = active_entries(people[0].s.community), ticked_past = active_entries(people[0].s.community_zapret);
 		for (let set in read_json(CATALOG_FILE, { sets: [] }).sets) {
 			let e = covered_by(domain, as_set(lists[geosite_code(set.name, lists)] ?? []));
 			if (e == null)
 				continue;
 			if (set.name in ticked) hit('vpn', 'list', set.name, e);
-			else push(off, set.name);
+			if (set.name in ticked_past) push(later, [ set.name, e ]);
+			else if (!(set.name in ticked)) push(off, set.name);
 		}
-		for (let p in people) {
-			let e = covered_by(domain, as_set(active_entries(p.s.domain), clean_domain));
-			if (e != null)
-				hit('vpn', p.name == '' ? 'own' : 'profile', p.name, e);
-		}
+		for (let l in later)
+			hit(past, 'list', l[0], l[1]);
 	}
 
 	let ips = ip ? [ ip ] : [];

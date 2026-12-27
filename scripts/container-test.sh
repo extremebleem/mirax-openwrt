@@ -332,7 +332,7 @@ try 'mirax profile add bob >/dev/null; for i in 1 2 3 4 5 6; do page my-pc -d "d
 try 'for i in 1 2 3 4 5 6; do page bob -d "domain=c$i.example&subnet=" >/dev/null & p=$!; mirax sub add "Extra$i" http://x.example/ >/dev/null; wait $p; [ "$(uci get mirax.bob.domain)" = c$i.example ] && [ "$(uci get mirax.extra$i)" = subscription ] || exit 1; mirax sub del extra$i; done' \
 	"and neither does a change in the panel get lost"
 try '[ "$(page nobody)" = 404 ]' "an unknown name gets a 404"
-timeout 8 docker exec $R-cli curl -s -m 5 http://my-pc.mirax.cfg/ | grep -q Аня && ok "the name resolves on the LAN" || bad "the name does not resolve on the LAN"
+timeout 8 docker exec $R-cli curl -s -m 5 http://my-pc.mirax.cfg/ | grep Аня >/dev/null && ok "the name resolves on the LAN" || bad "the name does not resolve on the LAN"
 
 say "subscriptions"
 try 'mirax sub add Rejected http://10.99.0.101/rejected >/dev/null; n="$(uci get mirax.main.active_node)"; ! mirax sub use rejected && [ "$(uci get mirax.main.active_sub)" = main_2 ] && [ "$(uci get mirax.main.active_node)" = "$n" ] && [ "$(mirax nodes | wc -l)" = 3 ] && mirax apply; r=$?; mirax sub del rejected; exit $r' \

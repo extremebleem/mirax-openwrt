@@ -84,6 +84,34 @@ sleep 1
 via zapped.example mangled "and works right away"
 run 'uci add_list mirax.routing.domain=tunnel.example; uci commit mirax; mirax apply' >/dev/null
 
+say "zapret: past the VPN"
+stage strategies 90-main.conf <<'X'
+@tcp 80,443 out=20 in=10
+--filter-tcp=80 --hostlist={lists}/sites.txt --hostlist={lists}/vpn.txt --hostlist={lists}/direct.txt --payload=http_req --lua-desync=http_hostcase:spell=hoSt
+--new --filter-tcp=443 --ipset={lists}/nodes.txt --lua-desync=drop
+X
+run 'mirax zapret save; mirax profile add zed >/dev/null; uci add_list mirax.zed.zapret_domain=tunnel.example; uci commit mirax; mirax apply' >/dev/null
+via tunnel.example mangled "somebody's zapret site leaves the tunnel, although it is on the VPN list"
+via listed.example tunnel "a ready-made list stays in it"
+try "ubus call luci.mirax where '{\"site\":\"tunnel.example\"}' | grep -q '\"to\": \"zapret\"'" "the panel names the rule that sends it there"
+run 'L="$(uci -q get mirax.routing.community)"; uci set mirax.lab=profile; uci set mirax.lab.enabled=0; uci set mirax.lab.keep="$L"; uci -q delete mirax.routing.community; for l in $L; do uci add_list mirax.routing.community_zapret=$l; done; uci commit mirax; mirax apply' >/dev/null
+via listed.example mangled "a ready-made list can go through zapret"
+run 'uci add_list mirax.routing.domain=listed.example; uci commit mirax; mirax apply' >/dev/null
+via listed.example tunnel "and one site of it through the VPN all the same"
+run 'mirax zapret disable' >/dev/null
+via tunnel.example tunnel "with zapret off its sites are in the tunnel"
+run 'mirax zapret enable' >/dev/null
+via tunnel.example mangled "and out of it again when zapret is back"
+try '[ "$(curl -s -m 8 -o /tmp/page -w "%{http_code}" -H "Host: zed.mirax.cfg" http://192.168.1.2/)" = 200 ] && grep -q "tunnel.example" /tmp/page' "the personal page shows them"
+try '[ "$(curl -s -m 8 -o /tmp/page -w "%{http_code}" -H "Host: zed.mirax.cfg" -d "domain=x.example&zapret=x.example&subnet=" http://192.168.1.2/)" = 422 ]' "a site in both lists is sent back"
+try '[ "$(curl -s -m 8 -o /dev/null -w "%{http_code}" -H "Host: zed.mirax.cfg" -d "domain=&subnet=" http://192.168.1.2/)" = 303 ] && uci get mirax.zed.zapret_domain | grep -q tunnel' "a page from before the update leaves them alone"
+try '[ "$(curl -s -m 8 -o /dev/null -w "%{http_code}" -H "Host: zed.mirax.cfg" -d "domain=&zapret=other.example&subnet=" http://192.168.1.2/)" = 303 ]' "and the page changes them"
+sleep 8
+via other.example mangled "right away"
+via tunnel.example tunnel "in both directions"
+run 'uci -q delete mirax.routing.community_zapret; for l in $(uci -q get mirax.lab.keep); do uci add_list mirax.routing.community=$l; done; uci delete mirax.lab; uci del_list mirax.routing.domain=listed.example; uci commit mirax; mirax profile del zed; mirax apply' >/dev/null
+ours; run 'mirax zapret save' >/dev/null
+
 say "zapret: mistakes"
 echo '@tcp 80
 --filter-tcp=80 --lua-desync=no_such_thing' | stage strategies 90-main.conf

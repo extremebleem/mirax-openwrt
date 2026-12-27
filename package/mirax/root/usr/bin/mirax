@@ -107,6 +107,20 @@ cmd_apply() {
 	return "$rc"
 }
 
+# Sites that zapret opens belong to the VPN while it is off.
+cmd_zapret() {
+	local rc was
+	was="$(mirax_get zapret enabled 0)"
+	zapret_main "$@"
+	rc=$?
+	if [ "$was" != "$(mirax_get zapret enabled 0)" ] && zapret_routes; then
+		zapret_unlock
+		_cmd_apply || rc=1
+		mirax_unlock
+	fi
+	return "$rc"
+}
+
 _cmd_apply() {
 	lock_or_die
 	mirax_portal_up || true
@@ -494,7 +508,7 @@ case "$1" in
 	profile)  shift; cmd_profile "$@" ;;
 	portal)   shift; cmd_portal "$@" ;;
 	sub)      shift; cmd_sub "$@" ;;
-	zapret)   shift; zapret_main "$@" ;;
+	zapret)   shift; cmd_zapret "$@" ;;
 	xray)     shift; xray_main "$@" ;;
 	nightly)  cmd_nightly ;;
 	rulesets) cmd_rulesets ;;

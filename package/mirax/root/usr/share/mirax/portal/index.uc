@@ -6,7 +6,7 @@
 // anyone opening the router admin panel.
 'use strict';
 
-import { open, stdin, popen } from 'fs';
+import { open, readfile, stdin, popen } from 'fs';
 import { cursor } from 'uci';
 import { active_entries, clean_domain, clean_subnet, parse_query } from 'mirax';
 
@@ -23,6 +23,7 @@ function opt(section, name, fallback) {
 const DOMAIN = lc(opt('main', 'portal_domain', 'mirax.cfg'));
 const PORT   = opt('main', 'portal_port', '80');
 const VPN_ON = opt('main', 'enabled', '0') == '1';
+const ZAPRET_ON = opt('zapret', 'enabled', '0') == '1';
 
 // ---- tiny HTTP helpers ------------------------------------------------------
 
@@ -99,41 +100,15 @@ function save_list(id, option, text) {
 
 // ---- pages ------------------------------------------------------------------
 
-const CSS = '
-:root { color-scheme:light dark; --bg:#f5f6f8; --card:#fff; --text:#1d2126; --dim:#646c76;
-        --line:#d5d9df; --accent:#1f7a4d; --ok:#e3f4ea; --bad:#fbe6e4; --bad-line:#d2463c }
-@media (prefers-color-scheme:dark) { :root { --bg:#15171a; --card:#1e2125; --text:#e8eaed;
-        --dim:#9aa2ac; --line:#363b42; --accent:#2a8f5c; --ok:#17352a; --bad:#41211f } }
-* { box-sizing:border-box }
-body { margin:0; padding:1.5rem 1rem; font:16px/1.5 system-ui,sans-serif; background:var(--bg); color:var(--text) }
-main { max-width:40rem; margin:0 auto }
-h1 { font-size:1.6rem; line-height:1.25; margin:0; overflow-wrap:anywhere }
-.dim { color:var(--dim) } .small { font-size:.9rem }
-header { margin-bottom:1.25rem } header p { margin:.25rem 0 0 }
-label { display:block; font-weight:600; margin-top:1.25rem }
-label + p { margin:.15rem 0 .5rem }
-textarea { display:block; width:100%; min-height:12rem; padding:.7rem .8rem; border-radius:8px;
-           border:1px solid var(--line); background:var(--card); color:inherit;
-           font:15px/1.6 ui-monospace,Menlo,Consolas,monospace; resize:vertical }
-textarea.short { min-height:5rem }
-:focus-visible { outline:2px solid var(--accent); outline-offset:1px }
-button { margin-top:1.25rem; padding:.75rem 1.5rem; border:0; border-radius:8px; background:var(--accent);
-         color:#fff; font:600 1rem/1.3 system-ui,sans-serif; cursor:pointer }
-button:disabled { opacity:.6; cursor:default }
-@media (max-width:30rem) { button { width:100% } }
-.note { padding:.7rem .9rem; border-radius:8px; margin-bottom:1.25rem; overflow-wrap:anywhere }
-.ok { background:var(--ok) } .err { background:var(--bad); border-left:4px solid var(--bad-line) }
-details { margin-top:1.25rem } summary { cursor:pointer; font-weight:600 }
-ul.links { list-style:none; padding:0 } ul.links a { display:block; padding:.8rem 1rem; margin-bottom:.5rem;
-  border:1px solid var(--line); border-radius:8px; background:var(--card); color:inherit; text-decoration:none }
-ul.links a:hover { border-color:var(--accent) } ul.links b { display:block }
-';
+// Both go into the page itself, so a browser never mixes a new page with an
+// old script.
+const HERE = '/usr/share/mirax/portal/';
 
-function page(title, inner) {
+function page(title, inner, wide) {
 	return '<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">' +
 	       '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-	       '<title>' + esc(title) + '</title><style>' + CSS + '</style></head>' +
-	       '<body><main>' + inner + '</main></body></html>';
+	       '<title>' + esc(title) + '</title><style>' + (readfile(HERE + 'page.css') ?? '') + '</style></head>' +
+	       '<body><main' + (wide ? '' : ' class="narrow"') + '>' + inner + '</main></body></html>';
 }
 
 function index_page() {
@@ -141,34 +116,57 @@ function index_page() {
 		'<li><a href="%s"><b>%s</b><span class="dim small">%s</span></a></li>',
 		esc(url_of(id)), esc(opt(id, 'name', id)), esc(host_of(id) + '.' + DOMAIN))));
 
-	return '<header><h1>Личные списки сайтов</h1><p class="dim">' +
+	return '<h1>Личные списки сайтов</h1><p class="dim">' +
 		(items == ''
-			? 'Пока ни одного нет. Их создают в панели роутера: Mirax, раздел «Маршрутизация».</p></header>'
-			: 'Выберите свой.</p></header><ul class="links">' + items + '</ul>');
+			? 'Пока ни одного нет. Их создают в панели роутера: Mirax, раздел «Маршрутизация».</p>'
+			: 'Выберите свой.</p><ul class="links">' + items + '</ul>');
 }
 
+function field(name, title, about, text) {
+	return sprintf('<div><label for="%s">%s</label><p class="dim small">%s</p>' +
+		'<textarea id="%s" name="%s" spellcheck="false" autocapitalize="off" autocomplete="off">\n%s</textarea></div>',
+		name, title, about, name, name, esc(text));
+}
+
+function state(name, on) {
+	return '<span class="state' + (on ? '' : ' off') + '">' + name + (on ? ' включён' : ' выключен') + '</span>';
+}
+
+// What arrives is a plain form with the lists as text, which works without
+// scripts. page.js puts them on the page as one list and writes them back into
+// the form to save.
 function edit_page(id, note, form) {
 	let domain = form ? form.domain : list_of(id, 'domain');
+	let zapret = form?.zapret ?? list_of(id, 'zapret_domain');
 	let subnet = form ? form.subnet : list_of(id, 'subnet');
 	let name = opt(id, 'name', id);
 
-	return page(name + ', сайты через VPN',
-		sprintf('<header><h1>%s</h1><p class="dim">Сайты, которые открываются через VPN. ' +
-		        'Списки других людей это не меняет.</p></header>', esc(name)) +
-		(note ?? '') +
-		(VPN_ON ? '' : '<div class="note err">Сейчас VPN на роутере выключен. Список сохранится и заработает, когда его включат.</div>') +
-		'<form method="post" onsubmit="this.querySelector(\'button\').disabled=true">' +
-		'<label for="domain">Сайты</label>' +
-		'<p class="dim small">По одному в строке, можно вставить ссылку целиком. ' +
-		'Чтобы временно отключить сайт, поставьте перед ним #.</p>' +
-		sprintf('<textarea id="domain" name="domain" spellcheck="false" autocapitalize="off" ' +
-		        'autocomplete="off" placeholder="example.com">\n%s</textarea>', esc(domain)) +
-		sprintf('<details%s><summary>IP-адреса и подсети</summary>', trim(subnet ?? '') != '' ? ' open' : '') +
-		'<label for="subnet" class="small">Адреса через VPN</label>' +
-		'<p class="dim small">Если у сервиса нет имени, например 203.0.113.0/24.</p>' +
-		sprintf('<textarea id="subnet" name="subnet" class="short" spellcheck="false" ' +
-		        'autocomplete="off" placeholder="203.0.113.0/24">\n%s</textarea></details>', esc(subnet)) +
-		'<button type="submit">Сохранить</button></form>');
+	return page(name + ', мои сайты',
+		'<script>document.documentElement.className="js"</script>' +
+		sprintf('<header><h1>%s</h1>', esc(name)) + state('Zapret', ZAPRET_ON) + state('VPN', VPN_ON) + '</header>' +
+		(ZAPRET_ON ? '' : '<div class="note err">Пока Zapret на роутере выключен, его сайты идут через VPN.</div>') +
+		(VPN_ON ? '' : '<div class="note err">VPN на роутере выключен. Его сайты заработают, когда его включат.</div>') +
+		'<div id="note" role="status"' + (note ? '>' + note : ' hidden>') + '</div>' +
+
+		'<div id="shell" hidden><div id="app"><form id="adder" class="add">' +
+		'<input id="find" type="text" inputmode="url" placeholder="Найти или добавить сайт" aria-label="Найти или добавить сайт" ' +
+		'aria-describedby="hint" autocapitalize="off" autocomplete="off" spellcheck="false">' +
+		'<div class="seg" role="group" aria-label="Как открывать новый сайт"><button type="button" class="zap" value="zapret">Zapret</button>' +
+		'<button type="button" class="vpn" value="vpn">VPN</button></div>' +
+		'<button id="go" class="go">Добавить</button></form><p id="hint" class="hint dim small" aria-live="polite"></p></div>' +
+		'<div id="tabs" class="tabs" role="group" aria-label="Что показать"><button type="button" id="text" class="text"></button></div>' +
+		'<div id="groups" class="groups"></div></div>' +
+
+		'<form id="lists" method="post"><p class="dim small">По одному сайту в строке. Строка с # впереди выключена, ' +
+		'а если в ней не адрес, она станет заголовком группы.</p><div class="lists">' +
+		field('zapret', 'Через Zapret', 'Провайдер замедляет или блокирует сайт. Работает без VPN.', zapret) +
+		field('domain', 'Через VPN', 'Сайт сам не пускает из России или не открылся через Zapret.', domain) +
+		field('subnet', 'IP-адреса через VPN', 'Если у сервиса нет имени, например 203.0.113.0/24.', subnet) +
+		'</div><button class="go plain">Сохранить</button></form>' +
+
+		'<div id="save" class="save" hidden><span id="count" aria-live="polite"></span>' +
+		'<button type="button" id="undo" class="undo">Отменить</button><button type="button" id="ok" class="go">Сохранить</button></div>' +
+		'<script>' + (readfile(HERE + 'page.js') ?? '') + '</script>', true);
 }
 
 // ---- request ----------------------------------------------------------------
@@ -210,19 +208,31 @@ if (!(len > 0) || len > 256 * 1024)
 
 let form = parse_query(stdin.read(len) ?? '', true);
 
-// A form always sends both fields; without them this is not our form, and
-// treating a missing field as an empty one would wipe the list.
+// A form always sends its fields; without them this is not our form, and
+// treating a missing field as an empty one would wipe the list. A page opened
+// before an update has no field for zapret: that list then stays as it is.
 if (form.domain == null || form.subnet == null)
 	send('400 Bad Request', edit_page(id, '<div class="note err">Запрос пришёл не полностью, ничего не изменено.</div>'));
 
 let wrong = [
 	...filter(active_entries(lines_of(form.domain)), s => clean_domain(s) == null),
+	...filter(active_entries(lines_of(form.zapret)), s => clean_domain(s) == null),
 	...filter(active_entries(lines_of(form.subnet)), s => clean_subnet(s) == null)
 ];
 if (length(wrong))
 	send('422 Unprocessable Entity', edit_page(id,
 		'<div class="note err">Не сохранено. Эти строки не похожи на адрес: <b>' +
 		esc(join(', ', slice(wrong, 0, 5))) + '</b></div>', form));
+
+// In both lists zapret would win and the other entry would do nothing.
+let vpn = {};
+for (let s in active_entries(lines_of(form.domain)))
+	vpn[clean_domain(s)] = true;
+let twice = filter(map(active_entries(lines_of(form.zapret)), clean_domain), s => vpn[s]);
+if (length(twice))
+	send('422 Unprocessable Entity', edit_page(id,
+		'<div class="note err">Не сохранено. Эти сайты есть в обоих списках, оставьте каждый в одном: <b>' +
+		esc(join(', ', slice(twice, 0, 5))) + '</b></div>', form));
 
 // Somebody else may be saving their list this very moment. One at a time, and
 // starting from what the file says now, not from what it said a second ago.
@@ -232,6 +242,8 @@ uci.unload('mirax');
 uci.load('mirax');
 
 save_list(id, 'domain', form.domain);
+if (form.zapret != null)
+	save_list(id, 'zapret_domain', form.zapret);
 save_list(id, 'subnet', form.subnet);
 uci.commit('mirax');
 lock?.close();

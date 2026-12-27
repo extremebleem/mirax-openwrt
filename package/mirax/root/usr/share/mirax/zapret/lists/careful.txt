@@ -1,0 +1,5 @@
+# Серверы, которые принимают подделку за настоящий запрос. Для них приём мягче.
+login.microsoftonline.com
+visualstudio.com
+exp-tas.com
+tumblr.com

@@ -268,10 +268,15 @@ zapret_apply() {
 	mirax_log "zapret $(zapret_version current) works, $(ls "$ZAPRET_RUN/args" | wc -l) strategies"
 }
 
-# After a change on the VPN side: the list of its sites is one of ours.
+# Are there sites that go past the VPN while zapret is on?
+zapret_routes() {
+	uci -q show mirax | grep -qE '^mirax\.[^.]+\.(zapret_domain|community_zapret)='
+}
+
+# After a change on the VPN side: its sites and those sent past it are lists of ours.
 zapret_follow() {
 	zapret_wanted && [ -n "$(zapret_version current)" ] || return 0
-	grep -q '/lists/vpn\.txt' "$ZAPRET_RUN"/args/* 2>/dev/null || return 0
+	grep -qE '/lists/(vpn|direct)\.txt' "$ZAPRET_RUN"/args/* 2>/dev/null || return 0
 	( zapret_apply ) >/dev/null 2>&1
 	return 0
 }
@@ -321,7 +326,7 @@ zapret_save() {
 
 _zapret_seed() {
 	local dir f
-	for dir in strategies lists; do
+	for dir in strategies lists fake; do
 		mkdir -p "$ZAPRET_DIR/$dir"
 		[ -n "$(ls "$ZAPRET_DIR/$dir")" ] && [ "$dir" = strategies ] && return 0
 		for f in "$ZAPRET_DEFAULTS/$dir"/*; do
