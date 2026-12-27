@@ -96,6 +96,11 @@ via listed.example tunnel "a ready-made list stays in it"
 try "ubus call luci.mirax where '{\"site\":\"tunnel.example\"}' | grep -q '\"to\": \"zapret\"'" "the panel names the rule that sends it there"
 run 'L="$(uci -q get mirax.routing.community)"; uci set mirax.lab=profile; uci set mirax.lab.enabled=0; uci set mirax.lab.keep="$L"; uci -q delete mirax.routing.community; for l in $L; do uci add_list mirax.routing.community_zapret=$l; done; uci commit mirax; mirax apply' >/dev/null
 via listed.example mangled "a ready-made list can go through zapret"
+voice='jsonfilter -i $(config) -e "@.routing.rules[@.port].outboundTag"'
+try "[ -z \"\$($voice)\" ]" "calls in Discord stay in the tunnel"
+run 'uci add_list mirax.routing.community_zapret=discord; uci commit mirax; mirax apply' >/dev/null
+try "[ \"\$($voice)\" = direct ]" "until Discord goes through zapret"
+run 'uci del_list mirax.routing.community_zapret=discord; uci commit mirax' >/dev/null
 run 'uci add_list mirax.routing.domain=listed.example; uci commit mirax; mirax apply' >/dev/null
 via listed.example tunnel "and one site of it through the VPN all the same"
 run 'mirax zapret disable' >/dev/null

@@ -114,6 +114,11 @@ let zapret_on = opt('zapret', 'enabled', '0') == '1';
 let past = map(merged('zapret_domain', clean_domain, 'domain'), d => 'domain:' + d);
 let past_lists = geosites('community_zapret');
 
+// Calls in Discord have no name to go by, only addresses that change all the
+// time and that others share. What tells them apart is the ports.
+const VOICE_PORTS = '19294-19344,50000-50100';
+let voice_past = zapret_on && 'discord' in active_entries(uci.get('mirax', 'routing', 'community_zapret'));
+
 let rules = [];
 
 if (opt('main', 'dns_hijack', '1') == '1')
@@ -123,6 +128,9 @@ let excludes = cleaned(active_entries(uci.get('mirax', 'routing', 'exclude_subne
                        clean_subnet, 'subnet');
 if (length(excludes))
 	push(rules, { type: 'field', ip: excludes, outboundTag: TAG_DIRECT });
+
+if (voice_past)
+	push(rules, { type: 'field', network: 'udp', port: VOICE_PORTS, outboundTag: TAG_DIRECT });
 
 // The first match wins. What somebody typed goes before the ready-made lists,
 // so that one site can be taken out of a list either way.
