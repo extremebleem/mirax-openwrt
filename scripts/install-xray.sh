@@ -9,6 +9,10 @@
 #   2. the GitLab mirror               - same files, reachable when GitHub is not
 #   3. the upstream XTLS zip           - a plain binary, no package manager
 #
+# With mirax on the router the running VPN is handed over to the new version,
+# and the old one returns if it is no good; `mirax xray update` there does the
+# same without a computer. Before mirax is installed this script is the way.
+#
 #   ./scripts/install-xray.sh              latest release
 #   ./scripts/install-xray.sh v26.9.9      a specific tag
 #   ./scripts/install-xray.sh --source=gitlab   skip straight to the mirror
@@ -163,7 +167,15 @@ if [ "$DRY" = 1 ]; then
 fi
 
 say "uploading"
-if [ "$GOT" = 'ipk' ]; then
+if ./scripts/rsh '[ -f /usr/lib/mirax/xray.sh ]' 2>/dev/null; then
+	./scripts/rcp "$PAYLOAD" ':/tmp/xray.upload' || {
+		echo "upload failed - most likely out of memory on the router" >&2
+		exit 1
+	}
+	say "handing over to it"
+	./scripts/rsh 'MIRAX_VERBOSE=1 mirax xray install /tmp/xray.upload'
+	exit
+elif [ "$GOT" = 'ipk' ]; then
 	./scripts/rcp "$PAYLOAD" ':/tmp/xray.ipk' || {
 		echo "upload failed - most likely out of space on /overlay" >&2
 		exit 1

@@ -87,6 +87,29 @@ function engine() {
 	};
 }
 
+// Asking Xray for its version starts it, which is too much for every poll.
+function xray_state() {
+	const cache = '/tmp/mirax/xray.version';
+	let s = stat('/usr/bin/xray');
+	if (!s)
+		return { version: '', latest: '', previous: '' };
+
+	let key = s.size + ' ' + s.mtime + ' ', known = read_line(cache), version;
+	if (index(known, key) == 0)
+		version = substr(known, length(key));
+	else {
+		version = match(sh('/usr/bin/xray version').output, /^Xray ([0-9.]+)/)?.[1] ?? '';
+		mkdir('/tmp/mirax');
+		if (version != '')
+			writefile(cache, key + version);
+	}
+	return {
+		version:  version,
+		latest:   read_line('/tmp/mirax/xray.latest'),
+		previous: read_line('/etc/mirax/xray.previous')
+	};
+}
+
 function subscriptions() {
 	let out = [], active = opt('active_sub', '');
 
@@ -270,6 +293,9 @@ const ACTIONS = {
 	sub_use:    { argc: 1, cmd: 'sub use' },
 	sub_del:    { argc: 1, cmd: 'sub del' },
 
+	xray_update:   { argc: 0, cmd: 'xray update' },
+	xray_rollback: { argc: 0, cmd: 'xray rollback' },
+
 	zapret_enable:   { argc: 0, cmd: 'zapret enable' },
 	zapret_disable:  { argc: 0, cmd: 'zapret disable' },
 	zapret_save:     { argc: 0, cmd: 'zapret save' },
@@ -291,6 +317,7 @@ const handlers = {
 			enabled:     opt('enabled', '0') == '1',
 			stopped:     !!stat('/var/run/mirax/stopped'),
 			installed:   !!stat('/usr/bin/xray'),
+			xray:        xray_state(),
 			engine:      eng,
 			steering:    sh('nft list table inet mirax >/dev/null').code == 0,
 			restarts:    { count: length(restarts), last: length(restarts) ? +restarts[-1] : 0 },

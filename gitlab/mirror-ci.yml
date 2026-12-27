@@ -1,27 +1,30 @@
 # Mirror the CI-built Xray packages from GitHub into this project's package
 # registry.
 #
-# A plain GitLab pull-mirror copies git refs only, and these .ipk files are
-# release assets - they are not in git at all. So the mirror stays useless
-# until something actively copies them, which is what this job does.
+# A GitLab pull-mirror copies git refs only, and these .ipk/.apk files are
+# release assets - they are not in git at all. So the mirror is useless until
+# something actively copies them, which is what this job does.
 #
-# The job runs on GitLab's shared runners, so it reaches GitHub from GitLab's
-# network rather than yours: that is the whole point of having the mirror.
+# It runs on GitLab's shared runners, so it reaches GitHub from GitLab's
+# network rather than from the network of whoever needs the packages. That is
+# the entire point of having the mirror.
 #
-# Install as .gitlab-ci.yml in the project that serves as the mirror.
-# and add a pipeline schedule (Build -> Pipeline schedules), daily is plenty.
+# Set up: Build -> Pipeline schedules -> new schedule (daily is plenty).
 
 stages:
   - sync
 
 variables:
   UPSTREAM: 'yichya/openwrt-xray'
-  # Only the architectures actually in use; add more when a router needs them.
+  # Architectures actually in use. Add more as routers need them.
   ARCHS: 'aarch64_cortex-a53 aarch64_cortex-a72 aarch64_generic x86_64'
+  PKG_NAME: 'openwrt-xray'
 
 sync-packages:
   stage: sync
   image: alpine:3.20
+  # Not on every push: the job costs runner minutes and nothing in git
+  # affects its result.
   rules:
     - if: $CI_PIPELINE_SOURCE == 'schedule'
     - if: $CI_PIPELINE_SOURCE == 'web'
@@ -48,47 +51,97 @@ sync-packages:
         [ "$TAG" = "$LATEST" ] || echo "WARNING: $LATEST came out without our .ipk files, using $TAG"
       fi
       VER="${TAG#v}"
-      echo "upstream release: $TAG"
+      BASE="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/${PKG_NAME}/${VER}"
 
-      BASE="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/openwrt-xray/${VER}"
+      echo "upstream release: $TAG  ->  package version $VER"
+
+      # What is already mirrored for this version. Asking the packages API is
+      # more reliable than probing the download URL.
+      present="$(curl -fsSL --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+          "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages?package_name=${PKG_NAME}&package_version=${VER}" \
+        | jq -r '.[0].id // empty')"
+
+      have=''
+      if [ -n "$present" ]; then
+        have="$(curl -fsSL --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+            "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/${present}/package_files" \
+          | jq -r '.[].file_name')"
+      fi
+
       uploaded=0
+      skipped=0
+      missing=0
 
       for arch in $ARCHS; do
-        file="openwrt-xray_${VER}-1_${arch}.ipk"
+        file="${PKG_NAME}_${VER}-1_${arch}.ipk"
 
-        # Skip what is already mirrored so a daily schedule is cheap.
-        if curl -fsI --header "JOB-TOKEN: $CI_JOB_TOKEN" "$BASE/$file" >/dev/null 2>&1; then
-          echo "  $file already present"
+        if echo "$have" | grep -qx "$file"; then
+          echo "  = $file"
+          skipped=$((skipped + 1))
           continue
         fi
 
-        echo "  fetching $file"
-        if ! curl -fsSL -o "$file" \
+        if ! curl -fsSL --retry 3 --retry-delay 5 -o "$file" \
              "https://github.com/$UPSTREAM/releases/download/$TAG/$file"; then
-          echo "  !! not published upstream for $arch, skipping"
+          echo "  ! $file not published upstream"
+          missing=$((missing + 1))
           continue
         fi
 
-        curl -fsS --fail --header "JOB-TOKEN: $CI_JOB_TOKEN" \
-             --upload-file "$file" "$BASE/$file"
-        echo "  uploaded $file ($(wc -c < "$file") bytes)"
+        curl -fsS --header "JOB-TOKEN: $CI_JOB_TOKEN" --upload-file "$file" "$BASE/$file"
+        echo "  + $file ($(wc -c < "$file") bytes)"
+        sha256sum "$file" >> SHA256SUMS.new
         rm -f "$file"
         uploaded=$((uploaded + 1))
       done
 
-      echo "done: $uploaded new file(s) for $VER"
+      echo "uploaded=$uploaded already-present=$skipped unavailable=$missing"
 
-      # A checksum list, because the upstream release publishes none.
-      : > SHA256SUMS
+      # The upstream release publishes no checksums, so provide some. Merge
+      # with whatever a previous run recorded for this version.
+      if [ -f SHA256SUMS.new ]; then
+        curl -fsSL "$BASE/SHA256SUMS" -o SHA256SUMS.old 2>/dev/null || : > SHA256SUMS.old
+        cat SHA256SUMS.old SHA256SUMS.new | sort -u -k2 > SHA256SUMS
+        curl -fsS --header "JOB-TOKEN: $CI_JOB_TOKEN" --upload-file SHA256SUMS "$BASE/SHA256SUMS"
+        echo "SHA256SUMS updated"
+      fi
+
+      if [ "$uploaded" = 0 ] && [ "$skipped" = 0 ]; then
+        echo "nothing mirrored - check ARCHS against the upstream asset names" >&2
+        exit 1
+      fi
+
+      # A release with links, so that the README can point at
+      # /-/releases/permalink/latest/downloads/<file> and never go stale.
+      # It carries the upstream date: mirroring an old version by hand must
+      # not make that one the latest.
+      REL="xray-$VER"
+      RELEASES="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases"
+      if ! curl -fsS --header "JOB-TOKEN: $CI_JOB_TOKEN" "$RELEASES/$REL" -o release.json 2>/dev/null; then
+        date="$(curl -fsSL "https://api.github.com/repos/$UPSTREAM/releases/tags/$TAG" | jq -r .published_at)"
+        jq -n --arg tag "$REL" --arg ver "$VER" --arg ref "$CI_COMMIT_SHA" --arg date "$date" \
+              --arg src "https://github.com/$UPSTREAM/releases/tag/$TAG" \
+          '{tag_name: $tag, ref: $ref, name: "Xray \($ver)", released_at: $date, description: "Source: \($src)"}' \
+          > new.json
+        curl -fsS --header "JOB-TOKEN: $CI_JOB_TOKEN" --header 'Content-Type: application/json' \
+          --data @new.json "$RELEASES" -o release.json
+        echo "release $REL created"
+      fi
+
+      add_link() { # name in the registry, permanent name
+        jq -e --arg n "$1" 'any(.assets.links[]; .name == $n)' release.json >/dev/null && return 0
+        jq -n --arg n "$1" --arg u "$BASE/$1" --arg p "/$2" \
+          '{name: $n, url: $u, direct_asset_path: $p, link_type: "package"}' > link.json
+        curl -fsS --header "JOB-TOKEN: $CI_JOB_TOKEN" --header 'Content-Type: application/json' \
+          --data @link.json "$RELEASES/$REL/assets/links" >/dev/null
+        echo "  link $2"
+      }
+
       for arch in $ARCHS; do
-        file="openwrt-xray_${VER}-1_${arch}.ipk"
-        if curl -fsSL --header "JOB-TOKEN: $CI_JOB_TOKEN" -o "$file" "$BASE/$file" 2>/dev/null; then
-          sha256sum "$file" >> SHA256SUMS
-          rm -f "$file"
-        fi
+        file="${PKG_NAME}_${VER}-1_${arch}.ipk"
+        if curl -fsIL "$BASE/$file" >/dev/null 2>&1; then add_link "$file" "${PKG_NAME}_${arch}.ipk"; fi
       done
-      curl -fsS --header "JOB-TOKEN: $CI_JOB_TOKEN" \
-           --upload-file SHA256SUMS "$BASE/SHA256SUMS"
+      if curl -fsIL "$BASE/SHA256SUMS" >/dev/null 2>&1; then add_link SHA256SUMS SHA256SUMS; fi
   artifacts:
     paths:
       - SHA256SUMS

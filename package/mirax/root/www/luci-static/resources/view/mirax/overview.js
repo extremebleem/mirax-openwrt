@@ -249,6 +249,41 @@ return view.extend({
 		}));
 	},
 
+	// ---- the engine --------------------------------------------------------
+
+	renderXray: function(x) {
+		var self = this;
+		// Not while the newer one is already in place, on trial.
+		var fresh = x.version && x.latest && x.latest != x.version;
+
+		function button(action, text, cls) {
+			return E('button', {
+				'type': 'button', 'class': 'cbi-button ' + (cls || ''),
+				'click': ui.createHandlerFn(self, function() {
+					return mirax.run(action).then(function() { return self.refresh(); });
+				})
+			}, text);
+		}
+
+		return [
+			E('div', { 'class': 'mx-row mx-head' }, [
+				E('div', { 'class': 'mx-grow' }, [
+					E('h3', {}, 'Xray'),
+					E('div', { 'class': 'mx-dim' }, !x.version ? _('Не установлен. Роутер скачает его сам.')
+						: fresh ? _('Стоит %s, вышла %s.').format(x.version, x.latest)
+						: _('Стоит %s.').format(x.version))
+				]),
+				x.previous && x.version ? button('xray_rollback', _('Вернуть ') + x.previous) : '',
+				button('xray_update', !x.version ? _('Установить') : fresh ? _('Обновить') : _('Проверить и обновить'),
+					!x.version || fresh ? 'cbi-button-positive' : '')
+			]),
+			E('p', { 'class': 'mx-dim mx-small' },
+				_('Новая версия сначала сама подключается к вашей ноде и только потом получает трафик. ' +
+				  'Если что-то не так, роутер оставит прежнюю. ' +
+				  'Когда памяти на обе сразу не хватает, VPN прерывается на несколько секунд.'))
+		];
+	},
+
 	// ---- plumbing ----------------------------------------------------------
 
 	// Measure what was never measured or went stale, once per page view.
@@ -285,6 +320,7 @@ return view.extend({
 			return self.renderNodes(data);
 		});
 		draw(this.subsBox, st.subs, function() { return self.renderSubs(st.subs); });
+		draw(this.xrayBox, st.xray, function() { return self.renderXray(st.xray); });
 
 		this.pingButton.disabled = data.measuring || !data.nodes.length;
 		this.pingButton.textContent = data.measuring ? _('Замеряю…') : _('Замерить задержку');
@@ -304,6 +340,7 @@ return view.extend({
 		this.hero     = E('div', { 'class': 'mx-card mx-hero' });
 		this.nodesBox = E('div');
 		this.subsBox  = E('div');
+		this.xrayBox  = E('div', { 'class': 'mx-card' });
 
 		this.pingButton = E('button', {
 			'type': 'button', 'class': 'cbi-button', 'click': function() {
@@ -343,7 +380,8 @@ return view.extend({
 					}, _('Добавить'))
 				]),
 				this.subsBox
-			])
+			]),
+			this.xrayBox
 		]);
 	},
 

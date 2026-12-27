@@ -11,6 +11,7 @@
 . /usr/lib/mirax/portal.sh
 . /usr/lib/mirax/probe.sh
 . /usr/lib/mirax/zapret.sh
+. /usr/lib/mirax/xray.sh
 
 usage() {
 	cat <<USAGE
@@ -41,6 +42,8 @@ Usage: mirax <command> [args]
   profile add <id> [name]   create a profile
   profile del <id>  remove a profile
   portal start|stop|status  the local-domain config pages
+  xray              Xray itself: status|update [version]|rollback|
+                    install <file>
   zapret            zapret2 for direct traffic: status|enable|disable|apply|
                     update [version]|rollback|test|import|giveback
   rulesets          refresh geosite.dat
@@ -225,8 +228,13 @@ cmd_watch() {
 				/usr/bin/mirax rulesets </dev/null >/dev/null 2>&1 &
 			fi
 			( zapret_check_up )
-			if zapret_nightly_due; then
-				/usr/bin/mirax zapret nightly </dev/null >/dev/null 2>&1 &
+			# Left by an update that did not live to its end.
+			if { [ -e "$XRAY_OLD" ] || [ -e "$XRAY_NEW" ]; } && mirax_lock 0; then
+				( xray_settle )
+				mirax_unlock
+			fi
+			if nightly_due; then
+				/usr/bin/mirax nightly </dev/null >/dev/null 2>&1 &
 			fi
 		fi
 
@@ -234,6 +242,19 @@ cmd_watch() {
 		sleep 5 &
 		wait $!
 	done
+}
+
+# Once a night, one after the other: are there newer versions?
+nightly_due() {
+	mirax_enabled || zapret_enabled || return 1
+	case "$(date +%H)" in 04|05) ;; *) return 1 ;; esac
+	[ "$(( $(date +%s) - $(date -r "$MIRAX_STATE/nightly" +%s 2>/dev/null || echo 0) ))" -gt 14400 ] || return 1
+	touch "$MIRAX_STATE/nightly"
+}
+
+cmd_nightly() {
+	mirax_enabled && xray_look
+	zapret_enabled && zapret_nightly
 }
 
 # One round of what the watchdog does, now.
@@ -339,6 +360,7 @@ cmd_status() {
 	printf 'xray:         %s\n' "$(mirax_xray_running \
 		&& echo "running (slot $slot, port $(mirax_engine_port "$slot"), ${rss:-?}MB of $(mirax_mem_limit)MB)" \
 		|| echo stopped)"
+	printf 'version:      %s\n' "$(xray_version || echo none)"
 	printf 'proxy:        %s\n' "$(mirax_steering_active && echo active || echo inactive)"
 	printf 'restarts:     %s\n' "$([ -s "$MIRAX_STATE/restarts" ] \
 		&& echo "$(wc -l < "$MIRAX_STATE/restarts") since boot, last $(date -r "$MIRAX_STATE/restarts" '+%F %T')" \
@@ -473,6 +495,8 @@ case "$1" in
 	portal)   shift; cmd_portal "$@" ;;
 	sub)      shift; cmd_sub "$@" ;;
 	zapret)   shift; zapret_main "$@" ;;
+	xray)     shift; xray_main "$@" ;;
+	nightly)  cmd_nightly ;;
 	rulesets) cmd_rulesets ;;
 	lists)    mirax_rulesets_list ;;
 	log)      cmd_log ;;

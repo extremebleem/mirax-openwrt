@@ -8,7 +8,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mirax
-PKG_VERSION:=0.3.0
+PKG_VERSION:=0.4.0
 PKG_RELEASE:=1
 
 PKG_MAINTAINER:=Mirax
@@ -22,8 +22,8 @@ define Package/mirax
   SUBMENU:=VPN
   TITLE:=Xray VPN control (subscription, routing, node switching)
   # Deliberately no xray-core dependency: the feed ships 25.1.30, which
-  # cannot complete REALITY against current servers. Install the upstream
-  # binary with scripts/install-xray.sh instead.
+  # cannot complete REALITY against current servers. mirax fetches a
+  # current one itself: `mirax xray update`.
   DEPENDS:=+curl +ucode +ucode-mod-fs +ucode-mod-uci \
            +jsonfilter +nftables +kmod-nft-tproxy +kmod-nf-socket \
            +kmod-nft-queue +kmod-nfnetlink-queue \
@@ -61,7 +61,8 @@ define Package/mirax/postinst
 /etc/init.d/rpcd restart >/dev/null 2>&1
 rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
 
-echo "mirax installed. Needs Xray >= 26 at /usr/bin/xray."
+echo "mirax installed. It runs Xray >= 26; get or update it with"
+echo "  mirax xray update"
 echo "Then import a subscription and turn it on, in LuCI under"
 echo "Services -> Mirax or here:"
 echo "  mirax sub import home 'https://...'"

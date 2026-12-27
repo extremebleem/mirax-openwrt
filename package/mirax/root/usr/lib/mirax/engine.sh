@@ -13,6 +13,44 @@
 
 TMP_CONFIG='/tmp/mirax/config.json'
 ENGINE_SUM='/var/run/mirax/engine.sum'     # what the running engine was built from
+XRAY_NEW="$XRAY_BIN.new"                   # an Xray nobody has tried yet
+XRAY_OLD="$XRAY_BIN.old"                   # there only while a new one is on trial
+XRAY_TRIAL=''
+
+# ---- the program --------------------------------------------------------------
+
+# $1 which one, by default the one in use. Echoes its version, or fails.
+xray_version() {
+	local v
+	v="$("${1:-$XRAY_BIN}" version 2>/dev/null | sed -n '1s/^Xray \([0-9][0-9.]*\).*/\1/p')"
+	[ -n "$v" ] && echo "$v"
+}
+
+# A new version whose judge is gone - the power went, the update was killed -
+# has not been found good. Runs under the lock, so nobody is judging right now.
+xray_recover() {
+	[ -z "$XRAY_TRIAL" ] || return 0
+	rm -f "$XRAY_NEW"
+	[ -e "$XRAY_OLD" ] || return 0
+	xray_put_back
+	mirax_err "an interrupted Xray update was undone, back to $(xray_version)"
+}
+
+# Cut short before the new file came in, both names mean the same file. Then
+# mv does nothing and calls it a success, so the other name is removed as well.
+xray_put_back() {
+	mv -f "$XRAY_OLD" "$XRAY_BIN" && rm -f "$XRAY_OLD"
+	sync
+}
+
+# The same for what is running: it may be the version nobody approved of.
+xray_settle() {
+	if [ -e "$XRAY_OLD" ] && mirax_wanted && [ -s "$MIRAX_NODES" ]; then
+		engine_apply
+	else
+		xray_recover
+	fi
+}
 
 # ---- process -----------------------------------------------------------------
 
@@ -97,12 +135,14 @@ xray_stop() {
 # Everything that would make a restart worthwhile, minus the tproxy port,
 # which differs purely because of the slot. The lists count too: Xray reads
 # geosite.dat once, at startup, so a new file needs a new process even when
-# the config text is identical.
+# the config text is identical. And so does Xray itself.
 _engine_sum() {
 	{
 		sed "s/\"port\": $2,/\"port\": TPROXY,/" "$1"
 		cat "$(mirax_geosite_path)" 2>/dev/null
 		mirax_mem_limit
+		date -r "$XRAY_BIN" +%s
+		ls -l "$XRAY_BIN" | awk '{ print $5 }'
 	} | md5sum | cut -d' ' -f1
 }
 
@@ -148,6 +188,14 @@ _engine_install() {
 
 # ---- replacing the engine ----------------------------------------------------
 
+# What matters is what a *fresh* engine costs while it starts, not what the
+# running one has grown to over hours of traffic - the old one is still holding
+# its own memory, we only need room beside it. Measured on this router: ~28MB
+# at startup against ~59MB after a while. Echoes MB.
+handover_needs() {
+	echo $(($(mirax_get main handover_need 30) + $(mirax_get main handover_margin 20)))
+}
+
 # Is there room to run a second engine for the length of a handover?
 handover_possible() {
 	local avail need
@@ -156,11 +204,7 @@ handover_possible() {
 	mirax_steering_active || return 1
 	mirax_xray_running || return 1
 
-	# What matters is what a *fresh* engine costs while it starts, not what
-	# the running one has grown to over hours of traffic - the old one is
-	# still holding its own memory, we only need room beside it. Measured on
-	# this router: ~28MB at startup against ~59MB after a while.
-	need=$(($(mirax_get main handover_need 30) + $(mirax_get main handover_margin 20)))
+	need="$(handover_needs)"
 	avail="$(mirax_mem_available)"
 	[ -n "$avail" ] || return 1
 
@@ -237,6 +281,9 @@ _engine_replace() {
 
 	if [ -n "$had" ]; then
 		mv "$cfg.prev" "$cfg"
+		# Not the config is on trial but the program, and the way back is
+		# with whoever tries it. The traffic stays held meanwhile.
+		[ -z "$XRAY_TRIAL" ] || return 1
 		if xray_start_slot "$slot"; then
 			mirax_hold_down
 			mirax_err "the new config would not start - the previous one is running again"
@@ -244,6 +291,21 @@ _engine_replace() {
 		fi
 	fi
 
+	engine_give_up
+	return 1
+}
+
+# Start the engine over as it is, to get back what it has grown by. The traffic
+# is held for the two or three seconds this takes.
+engine_refresh() {
+	local slot
+	slot="$(mirax_slot_active)"
+	mirax_hold_up
+	xray_stop_slot "$slot"
+	if xray_start_slot "$slot"; then
+		mirax_hold_down
+		return 0
+	fi
 	engine_give_up
 	return 1
 }
@@ -271,6 +333,7 @@ _engine_last_resort() {
 engine_apply() {
 	local from to rc
 
+	xray_recover
 	from="$(mirax_slot_active)"
 
 	if handover_possible; then
@@ -290,6 +353,9 @@ engine_apply() {
 		if [ "$to" != "$from" ]; then
 			_engine_install "$to"
 			_engine_handover "$from" "$to" && rc=0
+			# The program itself is what is being tried. The old one still
+			# runs and carries traffic, so leave it at that.
+			[ "$rc" = 0 ] || [ -z "$XRAY_TRIAL" ] || return 1
 			# The config for the other slot names the other port, so
 			# falling back means building it again for this one.
 			[ "$rc" = 0 ] || {

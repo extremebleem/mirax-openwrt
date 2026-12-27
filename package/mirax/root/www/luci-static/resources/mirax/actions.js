@@ -44,6 +44,8 @@ var LABELS = {
 	sub_import: [ _('Загружаю подписку'),   _('Подписка добавлена'),          _('Не удалось добавить подписку') ],
 	sub_use:    [ _('Переключаю подписку'), _('Подписка переключена'),        _('Не удалось переключить подписку') ],
 	sub_del:    [ _('Удаляю подписку'),     _('Подписка удалена'),            _('Не удалось удалить подписку') ],
+	xray_update:     [ _('Обновляю Xray, это займёт минуту-две'), _('Стоит последняя версия Xray'), _('Не удалось обновить Xray') ],
+	xray_rollback:   [ _('Возвращаю прежнюю версию Xray'), _('Прежняя версия Xray возвращена'), _('Не удалось вернуть прежнюю версию Xray') ],
 	zapret_enable:   [ _('Включаю Zapret'),        _('Zapret включён'),              _('Не удалось включить Zapret') ],
 	zapret_disable:  [ _('Выключаю Zapret'),       _('Zapret выключен'),             _('Не удалось выключить Zapret') ],
 	zapret_save:     [ _('Проверяю и применяю'),   _('Сохранено и работает'),        _('Не сохранено, Zapret работает как раньше') ],
@@ -57,6 +59,17 @@ var LABELS = {
 // What the usual failures mean and what to do about them. The log lines stay
 // underneath for the unusual ones.
 var REASONS = [
+	[ /but the VPN did not come up yet/,      _('Новая версия Xray не заработала. Прежняя возвращена, роутер поднимает VPN.') ],
+	[ /the VPN did not come up yet/,          _('Эта версия Xray не заработала. Трафик идёт напрямую.') ],
+	[ /went back to Xray (\S+)/,              _('Новая версия не справилась, роутер вернул Xray %s. VPN работает.') ],
+	[ /does not get through to the node, the present one does/, _('Новая версия не соединяется с вашей нодой, поэтому осталась прежняя.') ],
+	[ /the node does not answer now/,         _('Нода сейчас не отвечает, и проверить новую версию не на чем. Смените ноду или попробуйте позже.') ],
+	[ /Xray \S+ does not take this config/,   _('Новая версия не принимает ваши настройки, поэтому осталась прежняя.') ],
+	[ /are needed to try a new Xray/,         _('Мало свободной памяти, чтобы проверить новую версию. Переключите ноду или попробуйте позже.') ],
+	[ /a second Xray needs (\d+KB), only (\d+KB)/, _('На роутере не хватает места: на время обновления нужны обе версии Xray.') ],
+	[ /cannot be unpacked or does not run/,   _('Новая версия не запускается на этом роутере, осталась прежняя.') ],
+	[ /Xray download (failed|is damaged)/,    _('Не удалось скачать Xray. Ничего не изменено, попробуйте позже.') ],
+	[ /cannot find an Xray/,                  _('Не удалось узнать, какие есть версии Xray. Ничего не изменено, попробуйте позже.') ],
 	[ /only (\d+) site\(s\) answer/,         _('После замены открылось меньше сайтов, поэтому роутер вернул всё как было.') ],
 	[ /does not take these strategies/,       _('Новая версия не принимает ваши стратегии, осталась прежняя.') ],
 	[ /nfqws2 does not accept ([^:]+)/,       _('В стратегии %s ошибка, подробности ниже.') ],
@@ -193,9 +206,10 @@ function jobStrip(job) {
 
 // What the status adds up to, in one word for the colour and one line of text.
 function summary(st) {
-	if (!st.installed)
+	// While it is running it is there, whatever the file is doing.
+	if (!st.installed && !st.engine)
 		return { cls: 'mx-bad', text: _('Xray не установлен'),
-		         hint: _('Поставьте его скриптом scripts/install-xray.sh, без него VPN не поднимется.') };
+		         hint: _('Без него VPN не поднимется. Кнопка «Установить» внизу вкладки «Обзор».') };
 	if (!st.enabled)
 		return { cls: '', text: _('VPN выключен'), hint: _('Весь трафик идёт напрямую.') };
 	if (st.stopped)
@@ -223,7 +237,7 @@ function powerButton(st, after) {
 
 function wrap(children) {
 	return E('div', { 'class': 'mirax' }, [
-		E('link', { 'rel': 'stylesheet', 'href': L.resource('mirax/style.css') + '?v=0.3.0' })
+		E('link', { 'rel': 'stylesheet', 'href': L.resource('mirax/style.css') + '?v=0.4.0' })
 	].concat(children));
 }
 

@@ -4,9 +4,10 @@
 # server for it to go through. Needs Docker, no provider and no internet.
 #
 #   ./scripts/container-test.sh          run everything, about three minutes
-#                                        zapret goes on four routers beside it
-#   ONLY=traffic|versions|safety|moving ./scripts/container-test.sh
-#                                        one of those four alone; ONLY=vpn: none
+#                                        zapret goes on four routers beside it,
+#                                        replacing Xray on two more
+#   ONLY=traffic|versions|safety|moving|replace|return ./scripts/container-test.sh
+#                                        one of those six alone; ONLY=vpn: none
 #   KEEP=1 ./scripts/container-test.sh   leave the containers up afterwards
 #                                        (./scripts/ct 'mirax status')
 set -uo pipefail
@@ -121,6 +122,7 @@ docker cp -q "$WORK/geosite.dat" $R-wan:/tmp/web/lists/geosite.dat
 docker exec $R-wan sh -c 'echo "<html>blocked</html>" > /tmp/web/junk/geosite.dat; echo "vless://x" > /tmp/web/broken; echo "vless://00000000-0000-4000-8000-000000000000@10.99.0.1:443?security=reality&pbk=nonsense#Refused" > /tmp/web/rejected'
 mkdir -p "$WORK/web" "$WORK/old/opt/zapret2"
 python3 -I scripts/test/zapret-releases.py "$Z2FILE" "$WORK/web" "$WORK/old/opt/zapret2"
+python3 -I scripts/test/xray-releases.py "$WORK/web"
 docker cp -q "$WORK/web/." $R-wan:/tmp/web/
 docker exec $R-cli sh -c 'ip addr flush dev eth0; ip addr add 192.168.1.50/24 dev eth0
 	ip route add default via 192.168.1.1; echo nameserver 192.168.1.1 > /etc/resolv.conf'
@@ -138,16 +140,18 @@ finish() {
 	exit "$fail"
 }
 
-# The parts about zapret do not depend on the rest or on each other: each gets
+# These parts do not depend on the rest or on each other: each gets
 # a router of its own whose VPN is simply up, and they run at the same time.
 case "${ONLY:-}" in
-	traffic|versions|safety|moving)
+	traffic|versions|safety|moving|replace|return)
 		run 'mirax sub import Main http://10.99.0.101/good; uci add_list mirax.routing.community=telegram; uci commit mirax; mkdir -p /etc/mirax/assets; curl -s -o /etc/mirax/assets/geosite.dat http://10.99.0.101/lists/geosite.dat; mirax enable' >/dev/null
-		. scripts/test/zapret-checks.sh
-		"zapret_$ONLY"
+		case "$ONLY" in
+			replace|return) . scripts/test/xray-checks.sh; "xray_$ONLY" ;;
+			*)              . scripts/test/zapret-checks.sh; "zapret_$ONLY" ;;
+		esac
 		finish ;;
 	'')
-		for part in traffic versions safety moving; do
+		for part in traffic versions safety moving replace return; do
 			ONLY=$part bash scripts/container-test.sh > "$WORK/$part.log" 2>&1 &
 			parts="${parts:-} $part:$!"
 		done ;;

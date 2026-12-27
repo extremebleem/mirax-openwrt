@@ -122,6 +122,31 @@ mirax_bootstrap_start() {
 	return 1
 }
 
+# Download $1 into file $2, $3 bytes at most: directly if that works and through
+# the VPN if it does not, for the places programs come from are themselves among
+# what gets blocked. Once raised the tunnel is kept for the next file, until
+# mirax_download_end. Not for a $( ): the tunnel would be lost with the subshell.
+DOWNLOAD_TUNNEL=''
+
+mirax_download() {
+	local url="$1" out="$2" max="$3"
+	if [ -z "$DOWNLOAD_TUNNEL" ]; then
+		curl -fsSL --connect-timeout 10 --speed-limit 20000 --speed-time 15 -m 240 \
+			--max-filesize "$max" -o "$out" "$url" 2>/dev/null && return 0
+		[ -s "$MIRAX_NODES" ] && [ -x "$XRAY_BIN" ] || return 1
+		mirax_log "no luck directly, trying through the VPN"
+		mirax_bootstrap_start || return 1
+		DOWNLOAD_TUNNEL=1
+	fi
+	curl -fsSL --connect-timeout 10 -m 240 --max-filesize "$max" \
+		-x "$(mirax_bootstrap_url)" -o "$out" "$url" 2>/dev/null
+}
+
+mirax_download_end() {
+	[ -n "$DOWNLOAD_TUNNEL" ] && mirax_bootstrap_stop
+	DOWNLOAD_TUNNEL=''
+}
+
 # ---- geosite ---------------------------------------------------------------
 
 mirax_geosite_fresh() {

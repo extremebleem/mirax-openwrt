@@ -420,29 +420,13 @@ zapret_test() {
 
 # ---- versions ----------------------------------------------------------------------
 
-# Download, directly if that works and through the VPN if it does not: the
-# source is itself among the things that get slowed down.
-_zapret_get() {
-	local url="$1" out="$2" max="$3"
-	if [ -z "$ZAPRET_TUNNEL" ]; then
-		curl -fsSL --connect-timeout 10 --speed-limit 20000 --speed-time 15 -m 240 \
-			--max-filesize "$max" -o "$out" "$url" 2>/dev/null && return 0
-		[ -s "$MIRAX_NODES" ] && [ -x "$XRAY_BIN" ] || return 1
-		mirax_log "no luck directly, trying through the VPN"
-		mirax_bootstrap_start || return 1
-		ZAPRET_TUNNEL=1
-	fi
-	curl -fsSL --connect-timeout 10 -m 240 --max-filesize "$max" \
-		-x "$(mirax_bootstrap_url)" -o "$out" "$url" 2>/dev/null
-}
-
 # What the author's newest release is: "<tag> <url> <sha256>", into file $2.
 # Not on stdout: in a $( ) the tunnel would be lost with the subshell.
 _zapret_release() {
 	local tag="$1" out="$2" json=/tmp/mirax/zapret.json url
 	url="$(mirax_get zapret release_url "$ZAPRET_RELEASES")"
 	mkdir -p /tmp/mirax
-	_zapret_get "$url/${tag:+tags/}${tag:-latest}" "$json" 4194304 || {
+	mirax_download "$url/${tag:+tags/}${tag:-latest}" "$json" 4194304 || {
 		mirax_err "zapret: cannot reach the release page"
 		return 1
 	}
@@ -493,7 +477,7 @@ _zapret_fetch() {
 
 	arch="$(zapret_arch)" || { mirax_err "zapret2 has no build for this router"; return 1; }
 	mirax_log "downloading zapret2 $tag"
-	_zapret_get "$url" "$tmp/z.tgz" 33554432 || { mirax_err "zapret: the download failed"; return 1; }
+	mirax_download "$url" "$tmp/z.tgz" 33554432 || { mirax_err "zapret: the download failed"; return 1; }
 	[ "$(sha256sum "$tmp/z.tgz" | cut -d' ' -f1)" = "$sum" ] || {
 		mirax_err "zapret: the download is damaged (checksum), ignoring it"
 		return 1
@@ -612,12 +596,11 @@ zapret_update() {
 	mkdir -p /tmp/mirax
 	[ "$(mirax_mem_available)" -ge 24 ] || { mirax_err "not enough free memory to update zapret"; return 1; }
 	tmp="$(mktemp -d /tmp/mirax/zapret.XXXXXX)" || return 1
-	ZAPRET_TUNNEL=''
 	# In this shell, not in $( ): the tunnel is shared by both downloads.
 	_zapret_fetch "$tmp" "$1" > "$tmp/tag"
 	rc=$?
 	tag="$(cat "$tmp/tag")"
-	[ -n "$ZAPRET_TUNNEL" ] && mirax_bootstrap_stop
+	mirax_download_end
 	rm -rf "$tmp"
 	[ "$rc" = 0 ] || return 1
 
@@ -637,23 +620,15 @@ zapret_rollback() {
 # Once a night: is there something new? Installed only if asked to.
 zapret_nightly() {
 	local rel
-	ZAPRET_TUNNEL=''
 	if [ "$(mirax_get zapret auto_update 0)" = 1 ]; then
 		zapret_update
 		return
 	fi
 	mkdir -p /tmp/mirax
 	_zapret_release '' /tmp/mirax/zapret.rel && rel="$(cut -d' ' -f1 /tmp/mirax/zapret.rel)"
-	[ -n "$ZAPRET_TUNNEL" ] && mirax_bootstrap_stop
+	mirax_download_end
 	rm -f /tmp/mirax/zapret.rel
 	[ -n "$rel" ] && echo "$rel" > "$ZAPRET_LATEST"
-}
-
-zapret_nightly_due() {
-	zapret_enabled || return 1
-	case "$(date +%H)" in 04|05) ;; *) return 1 ;; esac
-	[ "$(( $(date +%s) - $(date -r "$MIRAX_STATE/zapret.night" +%s 2>/dev/null || echo 0) ))" -gt 14400 ] || return 1
-	touch "$MIRAX_STATE/zapret.night"
 }
 
 # ---- from the separate package, and back -------------------------------------------
